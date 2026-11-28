@@ -5735,3 +5735,35 @@ def test_note_operator_first_crack_keeps_a_finished_detection_reason() -> None:
 
     assert detected.status == "detected"
     assert again.reason == detected.reason
+
+
+def test_evidence_budget_applies_when_the_mark_lands_mid_poll() -> None:
+    """#269: a mark accepted during an uncapped drain still bounds evidence scoring."""
+    holder: dict[str, object] = {}
+
+    def mark_during_first_detect(call_count: int) -> None:
+        if call_count != 1:
+            return
+        store_ = holder["store"]
+        assert isinstance(store_, RoastSessionStore)
+        session_ = holder["session"]
+        assert isinstance(session_, RoastSession)
+        store_.record_event(session_, "first_crack_detected", provenance="manual_mark")
+
+    backend = _SideEffectBackend(
+        tuple(FirstCrackDetectorOutput(confirmed=False, confidence=0.1) for _ in range(5)),
+        mark_during_first_detect,
+    )
+    clock, store, session, pipeline, runtime = _runtime_with_backend(backend)
+    holder.update(store=store, session=session)
+    for sequence in (1, 2, 3, 4, 5):
+        pipeline.add_window(
+            _audio_window(sequence_number=sequence, started_at_monotonic_seconds=505.0 + sequence)
+        )
+    clock.monotonic_value = 512.0
+
+    runtime.process_available_windows(session_store=store, session=session)
+
+    # Window 1 ran on the live path before the mark; then at most two evidence windows.
+    assert pipeline.drain_limits[-1] is None
+    assert [window.sequence_number for window in backend.windows] == [1, 2, 3]

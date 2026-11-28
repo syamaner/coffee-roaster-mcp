@@ -988,6 +988,7 @@ class FirstCrackSessionRuntime:
                 # e-stop; bound the inference done in one poll. Unscored
                 # windows drop harmlessly from the bounded queue (#181).
                 drain_limit = _OPERATOR_MARK_EVIDENCE_DRAIN_LIMIT
+            evidence_scored = 0
             try:
                 for window in pipeline.drain_windows(max_windows=drain_limit):
                     self._processed_window_count += 1
@@ -997,9 +998,14 @@ class FirstCrackSessionRuntime:
                         # confirmation is logged as an fc_window row and the
                         # session's fc_model_confirmed flag, never as a second
                         # timeline event. Score only while still in
-                        # development, so drop clatter never counts.
+                        # development, so drop clatter never counts, and
+                        # within the per-poll budget even when the mark lands
+                        # after this poll began draining.
                         if not (session.active and session.phase == "development"):
                             break
+                        if evidence_scored >= _OPERATOR_MARK_EVIDENCE_DRAIN_LIMIT:
+                            break
+                        evidence_scored += 1
                         outcome = self._observe_after_operator_mark_locked(
                             session_store=session_store,
                             session=session,
