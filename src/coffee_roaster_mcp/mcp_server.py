@@ -3925,9 +3925,10 @@ def _create_mcp_server(
                 _resolve_session(server_context, session_id=result.session_id)
             )
         else:
-            server_context.first_crack_runtime.stop_for_session(
-                result.session_id, reason="manual first-crack override"
-            )
+            # #269: keep capture, recording and model scoring running; the
+            # recording ends at the drop (as after automatic detection, #181),
+            # not at the mark.
+            server_context.first_crack_runtime.note_operator_first_crack(result.session_id)
         return result
 
     @mcp.tool()
