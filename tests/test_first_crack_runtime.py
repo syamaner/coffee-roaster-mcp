@@ -5767,3 +5767,43 @@ def test_evidence_budget_applies_when_the_mark_lands_mid_poll() -> None:
     # Window 1 ran on the live path before the mark; then at most two evidence windows.
     assert pipeline.drain_limits[-1] is None
     assert [window.sequence_number for window in backend.windows] == [1, 2, 3]
+
+
+def test_detector_failure_racing_the_mark_keeps_the_recording() -> None:
+    """#269: a mark accepted while a live window fails still preserves capture."""
+    holder: dict[str, object] = {}
+
+    def mark_then_fail(call_count: int) -> None:
+        del call_count
+        store_ = holder["store"]
+        assert isinstance(store_, RoastSessionStore)
+        session_ = holder["session"]
+        assert isinstance(session_, RoastSession)
+        store_.record_event(session_, "first_crack_detected", provenance="manual_mark")
+        raise FirstCrackDetectorError("onnx session lost")
+
+    backend = _SideEffectBackend((), mark_then_fail)
+    clock, store, session, pipeline, runtime = _runtime_with_backend(backend)
+    holder.update(store=store, session=session)
+    pipeline.add_window(_audio_window(sequence_number=1, started_at_monotonic_seconds=506.0))
+    clock.monotonic_value = 509.0
+
+    snapshot = runtime.process_available_windows(session_store=store, session=session)
+
+    assert pipeline.stopped is False
+    assert snapshot.status == "pending"
+    assert snapshot.audio_running is True
+    assert snapshot.reason is not None and "recording continues" in snapshot.reason
+
+
+def test_detector_failure_without_a_mark_still_faults() -> None:
+    """#269 keeps the pre-mark contract: a live detector failure faults the runtime."""
+    backend = _FailingBackend()
+    clock, store, session, pipeline, runtime = _runtime_with_backend(backend)
+    pipeline.add_window(_audio_window(sequence_number=1, started_at_monotonic_seconds=506.0))
+    clock.monotonic_value = 509.0
+
+    snapshot = runtime.process_available_windows(session_store=store, session=session)
+
+    assert snapshot.status == "faulted"
+    assert pipeline.stopped is True

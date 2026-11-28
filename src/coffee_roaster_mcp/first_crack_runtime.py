@@ -1050,12 +1050,19 @@ class FirstCrackSessionRuntime:
                 if session_store.finalisation_blocks_session(session.id):
                     return self.snapshot()
                 self._mark_faulted_locked(f"First-crack detection failed: {exc}")
-            except (AudioCaptureError, FirstCrackDetectorError) as exc:
+            except AudioCaptureError as exc:
                 self._mark_faulted_locked(f"First-crack detection failed: {exc}")
             except Exception as exc:  # noqa: BLE001 - detector backends vary.
-                self._mark_faulted_locked(
-                    f"First-crack detection failed: {type(exc).__name__}: {exc}"
-                )
+                if _operator_marked_first_crack(session):
+                    # #269: a mark that landed while this window was being
+                    # scored makes the verdict evidence only; keep recording.
+                    self._stop_evidence_scoring_locked(exc)
+                elif isinstance(exc, FirstCrackDetectorError):
+                    self._mark_faulted_locked(f"First-crack detection failed: {exc}")
+                else:
+                    self._mark_faulted_locked(
+                        f"First-crack detection failed: {type(exc).__name__}: {exc}"
+                    )
 
             return self.snapshot()
 
@@ -1607,13 +1614,7 @@ class FirstCrackSessionRuntime:
                 )
             )
         except Exception as exc:  # noqa: BLE001 - detector backends vary.
-            # Evidence has no control value: a detector failure here stops
-            # scoring only, never capture or the recording.
-            self._inference_stopped = True
-            self._reason = (
-                "Evidence scoring after the operator mark stopped "
-                f"({type(exc).__name__}: {exc}); recording continues."
-            )
+            self._stop_evidence_scoring_locked(exc)
             return None
         session_store.record_first_crack_window_observation(
             session,
@@ -1624,6 +1625,22 @@ class FirstCrackSessionRuntime:
             fc_status=observation.fc_status,
         )
         return observation.confirmed
+
+    def _stop_evidence_scoring_locked(self, exc: Exception) -> None:
+        """Stop scoring after an operator mark without touching capture (#269).
+
+        Evidence has no control value, so a detector failure once the
+        operator has marked first crack stops inference only; capture and the
+        recording continue to the drop.
+
+        Args:
+            exc: The detector failure that ended evidence scoring.
+        """
+        self._inference_stopped = True
+        self._reason = (
+            "Evidence scoring after the operator mark stopped "
+            f"({type(exc).__name__}: {exc}); recording continues."
+        )
 
     def _can_process_locked(self, session: RoastSession) -> bool:
         if self._config.first_crack.mode != "audio":
