@@ -5636,39 +5636,39 @@ def test_operator_mark_scoring_stops_when_drop_lands_mid_drain() -> None:
     """#269: a window drained after the drop is never scored, so clatter never counts."""
     holder: dict[str, object] = {}
 
-    def drop_after_first(call_count: int) -> None:
-        if call_count == 1:
-            store_ = holder["store"]
-            assert isinstance(store_, RoastSessionStore)
-            session_ = holder["session"]
-            assert isinstance(session_, RoastSession)
-            store_.record_event(session_, "beans_dropped")
+    def mark_and_drop_during_first(call_count: int) -> None:
+        if call_count != 1:
+            return
+        store_ = holder["store"]
+        assert isinstance(store_, RoastSessionStore)
+        session_ = holder["session"]
+        assert isinstance(session_, RoastSession)
+        store_.record_event(session_, "first_crack_detected", provenance="manual_mark")
+        store_.record_event(session_, "beans_dropped")
 
     backend = _SideEffectBackend(
         (
             FirstCrackDetectorOutput(confirmed=False, confidence=0.4),
             FirstCrackDetectorOutput(confirmed=True, confidence=0.99),
         ),
-        drop_after_first,
+        mark_and_drop_during_first,
     )
     clock, store, session, pipeline, runtime = _runtime_with_backend(backend)
     holder.update(store=store, session=session)
+    pipeline.add_window(_audio_window(sequence_number=1, started_at_monotonic_seconds=506.0))
+    pipeline.add_window(_audio_window(sequence_number=2, started_at_monotonic_seconds=507.0))
     clock.monotonic_value = 509.0
-    store.record_event(session, "first_crack_detected", provenance="manual_mark")
-    runtime.note_operator_first_crack(session.id)
 
-    pipeline.add_window(_audio_window(sequence_number=1, started_at_monotonic_seconds=509.0))
-    pipeline.add_window(_audio_window(sequence_number=2, started_at_monotonic_seconds=510.0))
-    clock.monotonic_value = 512.0
     snapshot = runtime.process_available_windows(session_store=store, session=session)
 
+    assert pipeline.drain_limits[-1] is None
     assert [window.sequence_number for window in backend.windows] == [1]
     assert session.fc_model_confirmed is False
     assert snapshot.status == "pending"
 
 
 def test_operator_mark_bounds_inference_per_poll() -> None:
-    """#269: one poll scores at most two windows during development."""
+    """#269: one poll scores at most one window during development."""
     _clock, store, session, pipeline, backend, runtime = _operator_marked_runtime(
         tuple(FirstCrackDetectorOutput(confirmed=False, confidence=0.1) for _ in range(3))
     )
@@ -5679,10 +5679,11 @@ def test_operator_mark_bounds_inference_per_poll() -> None:
         )
     _clock.monotonic_value = 515.0
 
-    runtime.process_available_windows(session_store=store, session=session)
+    snapshot = runtime.process_available_windows(session_store=store, session=session)
 
-    assert [window.sequence_number for window in backend.windows] == [1, 2]
-    assert pipeline.drain_limits[-1] == 2
+    assert [window.sequence_number for window in backend.windows] == [1]
+    assert pipeline.drain_limits[-1] == 1
+    assert snapshot.processed_window_count == 1
 
 
 def test_mark_landing_during_live_scoring_keeps_the_operator_reason() -> None:
@@ -5762,11 +5763,13 @@ def test_evidence_budget_applies_when_the_mark_lands_mid_poll() -> None:
         )
     clock.monotonic_value = 512.0
 
-    runtime.process_available_windows(session_store=store, session=session)
+    snapshot = runtime.process_available_windows(session_store=store, session=session)
 
-    # Window 1 ran on the live path before the mark; then at most two evidence windows.
+    # Window 1 ran on the live path before the mark; then at most one evidence
+    # window. Drained but unscored windows are not counted as processed.
     assert pipeline.drain_limits[-1] is None
-    assert [window.sequence_number for window in backend.windows] == [1, 2, 3]
+    assert [window.sequence_number for window in backend.windows] == [1, 2]
+    assert snapshot.processed_window_count == 2
 
 
 def test_detector_failure_racing_the_mark_keeps_the_recording() -> None:
@@ -5847,6 +5850,7 @@ def test_evidence_confirmation_logs_the_model_onset(tmp_path: Path) -> None:
     pipeline.add_window(_audio_window(sequence_number=2, started_at_monotonic_seconds=510.0))
     clock.monotonic_value = 512.0
     runtime.process_available_windows(session_store=store, session=session)
+    runtime.process_available_windows(session_store=store, session=session)
 
     rows = [
         json.loads(line)
@@ -5862,3 +5866,28 @@ def test_evidence_confirmation_logs_the_model_onset(tmp_path: Path) -> None:
     assert fc_rows[1]["model_onset_session_seconds"] == 10.0
     assert fc_rows[1]["model_confirmed_session_seconds"] == 11.0
     assert session.first_crack_monotonic_seconds == 9.0
+
+
+def test_store_error_during_evidence_scoring_keeps_the_recording(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#269: a session ending under an evidence poll stops scoring, not the WAV."""
+    clock, store, session, pipeline, backend, runtime = _operator_marked_runtime(
+        (FirstCrackDetectorOutput(confirmed=False, confidence=0.2),)
+    )
+    runtime.note_operator_first_crack(session.id)
+
+    def ending(*args: object, **kwargs: object) -> None:
+        del args, kwargs
+        raise SessionLifecycleError("session is ending")
+
+    monkeypatch.setattr(store, "record_first_crack_window_observation", ending)
+    pipeline.add_window(_audio_window(sequence_number=1, started_at_monotonic_seconds=509.0))
+    clock.monotonic_value = 511.0
+
+    snapshot = runtime.process_available_windows(session_store=store, session=session)
+
+    assert snapshot.status == "pending"
+    assert pipeline.stopped is False
+    assert snapshot.audio_running is True
+    assert len(backend.windows) == 1
