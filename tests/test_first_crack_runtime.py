@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from threading import Event
@@ -23,11 +23,12 @@ from coffee_roaster_mcp.audio import (
 from coffee_roaster_mcp.config import AppConfig, AudioConfig, FirstCrackConfig, RecordingConfig
 from coffee_roaster_mcp.detector import (
     FirstCrackDetectorAdapter,
+    FirstCrackDetectorError,
     FirstCrackDetectorOutput,
     build_first_crack_detector_adapter,
 )
 from coffee_roaster_mcp.first_crack_runtime import FirstCrackSessionRuntime
-from coffee_roaster_mcp.session import RoastSessionStore, SessionLifecycleError
+from coffee_roaster_mcp.session import RoastSession, RoastSessionStore, SessionLifecycleError
 
 
 class ClockHarness:
@@ -2526,3 +2527,456 @@ def test_finalisation_fence_session_error_preserves_live_capture_handles(
     assert unfenced.status == "faulted"
     assert unfenced.reason == "First-crack detection failed: Session finalisation is in progress."
     assert runtime.finalise_for_session(session.id)[0] == "stopped"
+
+
+# --- #269: an operator mark keeps capture running and the model as evidence ---
+
+
+def _operator_marked_runtime(
+    outputs: Sequence[FirstCrackDetectorOutput],
+) -> tuple[
+    ClockHarness,
+    RoastSessionStore,
+    RoastSession,
+    FakeAudioPipeline,
+    MockDetectorBackend,
+    FirstCrackSessionRuntime,
+]:
+    """Build a charged session whose first crack the operator has just marked."""
+    clock = ClockHarness()
+    store = RoastSessionStore(utc_now=clock.utc_now, monotonic_now=clock.monotonic_now)
+    session = store.start_session()
+    backend = MockDetectorBackend(outputs)
+    pipeline = FakeAudioPipeline()
+    runtime = FirstCrackSessionRuntime(
+        config=AppConfig(first_crack=FirstCrackConfig(mode="audio", revision="v0.1.0")),
+        audio_pipeline_factory=lambda _: pipeline,
+        detector_adapter_factory=lambda config: build_first_crack_detector_adapter(
+            config,
+            _resolved_detector_artifacts(),
+            backend,
+        ),
+    )
+    runtime.start_for_session(session)
+    clock.monotonic_value = 505.0
+    store.record_event(session, "beans_added")
+    clock.monotonic_value = 509.0
+    store.record_event(session, "first_crack_detected")
+    return clock, store, session, pipeline, backend, runtime
+
+
+def test_operator_mark_keeps_capture_running_and_scores_as_evidence_only() -> None:
+    """#269: the mark keeps the recording going; the model's verdict is logged only."""
+    clock, store, session, pipeline, backend, runtime = _operator_marked_runtime(
+        (
+            FirstCrackDetectorOutput(confirmed=False, confidence=0.3),
+            FirstCrackDetectorOutput(
+                confirmed=True, confidence=0.97, detected_at_monotonic_seconds=511.0
+            ),
+        )
+    )
+
+    noted = runtime.note_operator_first_crack(session.id)
+
+    assert pipeline.stopped is False
+    assert noted.status == "pending"
+    assert noted.active is True
+    assert noted.audio_running is True
+    assert noted.reason is not None and "evidence only" in noted.reason
+    assert session.phase == "development"
+
+    pipeline.add_window(_audio_window(sequence_number=1, started_at_monotonic_seconds=509.0))
+    clock.monotonic_value = 511.0
+    listening = runtime.process_available_windows(session_store=store, session=session)
+
+    assert listening.status == "pending"
+    assert [window.sequence_number for window in backend.windows] == [1]
+    assert session.fc_window_count == 1
+    assert session.fc_model_confirmed is False
+
+    pipeline.add_window(_audio_window(sequence_number=2, started_at_monotonic_seconds=510.0))
+    clock.monotonic_value = 512.0
+    confirmed = runtime.process_available_windows(session_store=store, session=session)
+
+    assert confirmed.status == "detected"
+    assert confirmed.reason is not None and "operator mark" in confirmed.reason
+    assert session.fc_model_confirmed is True
+    assert session.fc_window_count == 2
+    # The operator's mark stays the one first-crack event, at its own time.
+    assert [event.kind for event in session.event_timeline] == [
+        "beans_added",
+        "first_crack_detected",
+    ]
+    assert session.first_crack_monotonic_seconds == 9.0
+    # Capture keeps running after the model's verdict; scoring stops.
+    assert pipeline.stopped is False
+    assert confirmed.audio_running is True
+    pipeline.add_window(_audio_window(sequence_number=3, started_at_monotonic_seconds=511.0))
+    runtime.process_available_windows(session_store=store, session=session)
+    assert [window.sequence_number for window in backend.windows] == [1, 2]
+
+    # The drop is the recording's stop, as after an automatic detection (#181).
+    stopped = runtime.stop_for_session(session.id, reason="beans dropped")
+    assert pipeline.stopped is True
+    assert stopped.audio_running is False
+
+
+def test_operator_mark_drops_pre_charge_windows_from_evidence_scoring() -> None:
+    """#269: the evidence path keeps the #192 pre-charge cutoff."""
+    clock, store, session, pipeline, _backend, runtime = _operator_marked_runtime(
+        (
+            FirstCrackDetectorOutput(
+                confirmed=True, confidence=0.99, detected_at_monotonic_seconds=504.5
+            ),
+        )
+    )
+    runtime.note_operator_first_crack(session.id)
+
+    pipeline.add_window(_audio_window(sequence_number=1, started_at_monotonic_seconds=503.0))
+    clock.monotonic_value = 510.0
+    snapshot = runtime.process_available_windows(session_store=store, session=session)
+
+    assert snapshot.status == "pending"
+    assert session.fc_model_confirmed is False
+    assert session.fc_window_count == 1
+
+
+def test_note_operator_first_crack_ignores_other_sessions() -> None:
+    """#269: a mark for another session neither stops nor relabels this runtime."""
+    _clock, _store, session, pipeline, _backend, runtime = _operator_marked_runtime(())
+
+    snapshot = runtime.note_operator_first_crack("some-other-session")
+
+    assert pipeline.stopped is False
+    assert snapshot.reason != (
+        "Operator marked first crack; audio detection continues as evidence only."
+    )
+    assert snapshot.active is True
+    assert session.phase == "development"
+
+
+def test_operator_mark_is_never_replaced_by_post_drop_recovery() -> None:
+    """#269: the #191 drop-time recovery must not override an operator mark."""
+    clock, store, session, pipeline, backend, runtime = _operator_marked_runtime(
+        (
+            FirstCrackDetectorOutput(
+                confirmed=True, confidence=0.99, detected_at_monotonic_seconds=512.0
+            ),
+        )
+    )
+    runtime.note_operator_first_crack(session.id)
+    clock.monotonic_value = 520.0
+    store.record_event(session, "beans_dropped")
+    pipeline.add_window(_audio_window(sequence_number=1, started_at_monotonic_seconds=511.0))
+
+    snapshot = runtime.process_pending_windows_after_drop(session_store=store, session=session)
+
+    assert backend.windows == []
+    assert snapshot.status == "pending"
+    assert session.first_crack_monotonic_seconds == 9.0
+
+
+class _SideEffectBackend:
+    """Detector double that runs a callback before returning each output."""
+
+    def __init__(
+        self,
+        outputs: Sequence[FirstCrackDetectorOutput],
+        before_detect: Callable[[int], None],
+    ) -> None:
+        self._outputs = list(outputs)
+        self._before_detect = before_detect
+        self.windows: list[AudioWindow] = []
+
+    def detect(self, window: AudioWindow) -> FirstCrackDetectorOutput:
+        self.windows.append(window)
+        self._before_detect(len(self.windows))
+        return self._outputs.pop(0)
+
+
+class _FailingBackend:
+    """Detector double whose every call raises."""
+
+    def __init__(self) -> None:
+        self.calls = 0
+
+    def detect(self, window: AudioWindow) -> FirstCrackDetectorOutput:
+        del window
+        self.calls += 1
+        raise FirstCrackDetectorError("onnx session lost")
+
+
+def _runtime_with_backend(
+    backend: object,
+) -> tuple[
+    ClockHarness, RoastSessionStore, RoastSession, FakeAudioPipeline, FirstCrackSessionRuntime
+]:
+    clock = ClockHarness()
+    store = RoastSessionStore(utc_now=clock.utc_now, monotonic_now=clock.monotonic_now)
+    session = store.start_session()
+    pipeline = FakeAudioPipeline()
+    runtime = FirstCrackSessionRuntime(
+        config=AppConfig(first_crack=FirstCrackConfig(mode="audio", revision="v0.1.0")),
+        audio_pipeline_factory=lambda _: pipeline,
+        detector_adapter_factory=lambda config: build_first_crack_detector_adapter(
+            config,
+            _resolved_detector_artifacts(),
+            backend,  # type: ignore[arg-type]
+        ),
+    )
+    runtime.start_for_session(session)
+    clock.monotonic_value = 505.0
+    store.record_event(session, "beans_added")
+    return clock, store, session, pipeline, runtime
+
+
+def test_detector_failure_after_operator_mark_stops_scoring_not_recording() -> None:
+    """#269: evidence has no control value; a detector error never cuts the WAV."""
+    backend = _FailingBackend()
+    clock, store, session, pipeline, runtime = _runtime_with_backend(backend)
+    clock.monotonic_value = 509.0
+    store.record_event(session, "first_crack_detected")
+    runtime.note_operator_first_crack(session.id)
+
+    pipeline.add_window(_audio_window(sequence_number=1, started_at_monotonic_seconds=509.0))
+    clock.monotonic_value = 511.0
+    failed = runtime.process_available_windows(session_store=store, session=session)
+
+    assert pipeline.stopped is False
+    assert failed.status == "pending"
+    assert failed.audio_running is True
+    assert failed.reason is not None and "recording continues" in failed.reason
+    pipeline.add_window(_audio_window(sequence_number=2, started_at_monotonic_seconds=510.0))
+    runtime.process_available_windows(session_store=store, session=session)
+    assert backend.calls == 1
+
+
+def test_operator_mark_scoring_stops_when_drop_lands_mid_drain() -> None:
+    """#269: a window drained after the drop is never scored, so clatter never counts."""
+    holder: dict[str, object] = {}
+
+    def drop_after_first(call_count: int) -> None:
+        if call_count == 1:
+            store_ = holder["store"]
+            assert isinstance(store_, RoastSessionStore)
+            session_ = holder["session"]
+            assert isinstance(session_, RoastSession)
+            store_.record_event(session_, "beans_dropped")
+
+    backend = _SideEffectBackend(
+        (
+            FirstCrackDetectorOutput(confirmed=False, confidence=0.4),
+            FirstCrackDetectorOutput(confirmed=True, confidence=0.99),
+        ),
+        drop_after_first,
+    )
+    clock, store, session, pipeline, runtime = _runtime_with_backend(backend)
+    holder.update(store=store, session=session)
+    clock.monotonic_value = 509.0
+    store.record_event(session, "first_crack_detected")
+    runtime.note_operator_first_crack(session.id)
+
+    pipeline.add_window(_audio_window(sequence_number=1, started_at_monotonic_seconds=509.0))
+    pipeline.add_window(_audio_window(sequence_number=2, started_at_monotonic_seconds=510.0))
+    clock.monotonic_value = 512.0
+    snapshot = runtime.process_available_windows(session_store=store, session=session)
+
+    assert [window.sequence_number for window in backend.windows] == [1]
+    assert session.fc_model_confirmed is False
+    assert snapshot.status == "pending"
+
+
+def test_operator_mark_bounds_inference_per_poll() -> None:
+    """#269: one poll scores at most two windows during development."""
+    _clock, store, session, pipeline, backend, runtime = _operator_marked_runtime(
+        tuple(FirstCrackDetectorOutput(confirmed=False, confidence=0.1) for _ in range(3))
+    )
+    runtime.note_operator_first_crack(session.id)
+    for sequence in (1, 2, 3):
+        pipeline.add_window(
+            _audio_window(sequence_number=sequence, started_at_monotonic_seconds=508.0 + sequence)
+        )
+    _clock.monotonic_value = 515.0
+
+    runtime.process_available_windows(session_store=store, session=session)
+
+    assert [window.sequence_number for window in backend.windows] == [1, 2]
+    assert pipeline.drain_limits[-1] == 2
+
+
+def test_mark_landing_during_live_scoring_keeps_the_operator_reason() -> None:
+    """#269: a mark that races a confirming window is reported as the operator's."""
+    holder: dict[str, object] = {}
+
+    def mark_during_detect(call_count: int) -> None:
+        del call_count
+        store_ = holder["store"]
+        assert isinstance(store_, RoastSessionStore)
+        session_ = holder["session"]
+        assert isinstance(session_, RoastSession)
+        store_.record_event(session_, "first_crack_detected")
+
+    backend = _SideEffectBackend(
+        (
+            FirstCrackDetectorOutput(
+                confirmed=True, confidence=0.95, detected_at_monotonic_seconds=507.0
+            ),
+        ),
+        mark_during_detect,
+    )
+    clock, store, session, pipeline, runtime = _runtime_with_backend(backend)
+    holder.update(store=store, session=session)
+    pipeline.add_window(_audio_window(sequence_number=1, started_at_monotonic_seconds=506.0))
+    clock.monotonic_value = 509.0
+
+    snapshot = runtime.process_available_windows(session_store=store, session=session)
+
+    assert snapshot.status == "detected"
+    assert snapshot.reason is not None and "operator mark" in snapshot.reason
+    assert [event.kind for event in session.event_timeline] == [
+        "beans_added",
+        "first_crack_detected",
+    ]
+
+
+def test_note_operator_first_crack_keeps_a_finished_detection_reason() -> None:
+    """#269: once detection has finished, a later mark does not relabel it."""
+    _clock, _store, session, _pipeline, _backend, runtime = _operator_marked_runtime(
+        (FirstCrackDetectorOutput(confirmed=True, confidence=0.97),)
+    )
+    runtime.note_operator_first_crack(session.id)
+    _pipeline.add_window(_audio_window(sequence_number=1, started_at_monotonic_seconds=509.0))
+    _clock.monotonic_value = 511.0
+    detected = runtime.process_available_windows(session_store=_store, session=session)
+
+    again = runtime.note_operator_first_crack(session.id)
+
+    assert detected.status == "detected"
+    assert again.reason == detected.reason
+
+
+def test_evidence_budget_applies_when_the_mark_lands_mid_poll() -> None:
+    """#269: a mark accepted during an uncapped drain still bounds evidence scoring."""
+    holder: dict[str, object] = {}
+
+    def mark_during_first_detect(call_count: int) -> None:
+        if call_count != 1:
+            return
+        store_ = holder["store"]
+        assert isinstance(store_, RoastSessionStore)
+        session_ = holder["session"]
+        assert isinstance(session_, RoastSession)
+        store_.record_event(session_, "first_crack_detected")
+
+    backend = _SideEffectBackend(
+        tuple(FirstCrackDetectorOutput(confirmed=False, confidence=0.1) for _ in range(5)),
+        mark_during_first_detect,
+    )
+    clock, store, session, pipeline, runtime = _runtime_with_backend(backend)
+    holder.update(store=store, session=session)
+    for sequence in (1, 2, 3, 4, 5):
+        pipeline.add_window(
+            _audio_window(sequence_number=sequence, started_at_monotonic_seconds=505.0 + sequence)
+        )
+    clock.monotonic_value = 512.0
+
+    runtime.process_available_windows(session_store=store, session=session)
+
+    # Window 1 ran on the live path before the mark; then at most two evidence windows.
+    assert pipeline.drain_limits[-1] is None
+    assert [window.sequence_number for window in backend.windows] == [1, 2, 3]
+
+
+def test_detector_failure_racing_the_mark_keeps_the_recording() -> None:
+    """#269: a mark accepted while a live window fails still preserves capture."""
+    holder: dict[str, object] = {}
+
+    def mark_then_fail(call_count: int) -> None:
+        del call_count
+        store_ = holder["store"]
+        assert isinstance(store_, RoastSessionStore)
+        session_ = holder["session"]
+        assert isinstance(session_, RoastSession)
+        store_.record_event(session_, "first_crack_detected")
+        raise FirstCrackDetectorError("onnx session lost")
+
+    backend = _SideEffectBackend((), mark_then_fail)
+    clock, store, session, pipeline, runtime = _runtime_with_backend(backend)
+    holder.update(store=store, session=session)
+    pipeline.add_window(_audio_window(sequence_number=1, started_at_monotonic_seconds=506.0))
+    clock.monotonic_value = 509.0
+
+    snapshot = runtime.process_available_windows(session_store=store, session=session)
+
+    assert pipeline.stopped is False
+    assert snapshot.status == "pending"
+    assert snapshot.audio_running is True
+    assert snapshot.reason is not None and "recording continues" in snapshot.reason
+
+
+def test_detector_failure_without_a_mark_still_faults() -> None:
+    """#269 keeps the pre-mark contract: a live detector failure faults the runtime."""
+    backend = _FailingBackend()
+    clock, store, session, pipeline, runtime = _runtime_with_backend(backend)
+    pipeline.add_window(_audio_window(sequence_number=1, started_at_monotonic_seconds=506.0))
+    clock.monotonic_value = 509.0
+
+    snapshot = runtime.process_available_windows(session_store=store, session=session)
+
+    assert snapshot.status == "faulted"
+    assert pipeline.stopped is True
+
+
+def test_evidence_confirmation_logs_the_model_onset(tmp_path: Path) -> None:
+    """#269: the model's own onset and confirmation are logged on its confirming row."""
+    import json
+
+    clock = ClockHarness()
+    store = RoastSessionStore(
+        utc_now=clock.utc_now,
+        monotonic_now=clock.monotonic_now,
+        default_log_dir=tmp_path / "roasts",
+    )
+    session = store.start_session()
+    backend = MockDetectorBackend(
+        (
+            FirstCrackDetectorOutput(confirmed=False, confidence=0.3),
+            FirstCrackDetectorOutput(confirmed=True, confidence=0.97),
+        )
+    )
+    pipeline = FakeAudioPipeline()
+    runtime = FirstCrackSessionRuntime(
+        config=AppConfig(first_crack=FirstCrackConfig(mode="audio", revision="v0.1.0")),
+        audio_pipeline_factory=lambda _: pipeline,
+        detector_adapter_factory=lambda config: build_first_crack_detector_adapter(
+            config,
+            _resolved_detector_artifacts(),
+            backend,
+        ),
+    )
+    runtime.start_for_session(session)
+    clock.monotonic_value = 505.0
+    store.record_event(session, "beans_added")
+    clock.monotonic_value = 509.0
+    store.record_event(session, "first_crack_detected")
+    runtime.note_operator_first_crack(session.id)
+
+    pipeline.add_window(_audio_window(sequence_number=1, started_at_monotonic_seconds=509.0))
+    pipeline.add_window(_audio_window(sequence_number=2, started_at_monotonic_seconds=510.0))
+    clock.monotonic_value = 512.0
+    runtime.process_available_windows(session_store=store, session=session)
+
+    rows = [
+        json.loads(line)
+        for path in (tmp_path / "roasts").rglob("*.jsonl")
+        for line in path.read_text(encoding="utf-8").splitlines()
+    ]
+    fc_rows = [row for row in rows if row["type"] == "fc_window"]
+    assert [row["confirmed"] for row in fc_rows] == [False, True]
+    assert "model_onset_session_seconds" not in fc_rows[0]
+    assert "model_confirmed_session_seconds" not in fc_rows[0]
+    # The confirming window starts at 510.0 and ends at 511.0; the session
+    # started at 500.0, so the model's onset and confirmation are 10 s and 11 s.
+    assert fc_rows[1]["model_onset_session_seconds"] == 10.0
+    assert fc_rows[1]["model_confirmed_session_seconds"] == 11.0
+    assert session.first_crack_monotonic_seconds == 9.0

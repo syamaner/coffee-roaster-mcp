@@ -1063,10 +1063,10 @@ def create_mcp_server(
         if not server_context.config.first_crack.allow_manual_override:
             raise ValueError("Manual first-crack override is disabled by configuration.")
         result = _record_session_event(ctx, "first_crack_detected")
-        server_context.first_crack_runtime.stop_for_session(
-            result.session_id,
-            reason="manual first-crack override",
-        )
+        # #269: keep capture, recording and model scoring running; the
+        # recording ends at the drop (as after automatic detection, #181),
+        # not at the mark.
+        server_context.first_crack_runtime.note_operator_first_crack(result.session_id)
         return result
 
     @mcp.tool()
@@ -1484,8 +1484,18 @@ def _start_first_crack_runtime(
     *,
     session: RoastSession,
 ) -> None:
-    """Start first-crack runtime preparation for a newly created session."""
-    server_context.first_crack_runtime.start_for_session(session)
+    """Start first-crack runtime preparation for a newly created session.
+
+    #269: start-up callers hold a read snapshot taken before charge, but the
+    recorder reads charge and first-crack times from this session when it
+    closes. Hand the runtime the live store session so the recording sidecar's
+    milestones are filled; fall back to the snapshot only if the live session
+    is no longer the active one.
+    """
+    live_session = server_context.session_store.get_active_session()
+    server_context.first_crack_runtime.start_for_session(
+        live_session if live_session is not None and live_session.id == session.id else session
+    )
 
 
 def _process_first_crack_runtime_for_active_session(

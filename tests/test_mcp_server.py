@@ -2526,7 +2526,10 @@ def test_get_roast_state_exposes_first_crack_statuses(tmp_path: Path) -> None:
         detected_state.first_crack_status.detected_monotonic_seconds
         == detected.event.monotonic_seconds
     )
-    assert audio_runtime.stopped_sessions == [audio_start.session.session_id]
+    # #269: an operator mark must not stop capture or recording; the runtime
+    # keeps scoring as evidence until the drop.
+    assert audio_runtime.stopped_sessions == []
+    assert audio_runtime.operator_marked_sessions == [audio_start.session.session_id]
 
     audio_unavailable_config_path = tmp_path / "audio-unavailable.yaml"
     audio_unavailable_config_path.write_text(
@@ -4969,14 +4972,17 @@ class FakeFirstCrackRuntime:
         self.inference_overrun_count = inference_overrun_count
         self.active_session_id: str | None = None
         self.started_sessions: list[str] = []
+        self.started_session_objects: list[RoastSession] = []
         self.processed_sessions: list[str] = []
         self.processed_after_drop_sessions: list[bool] = []
         self.stopped_sessions: list[str] = []
+        self.operator_marked_sessions: list[str] = []
         self.discarded_sessions: list[str] = []
 
     def start_for_session(self, session: RoastSession) -> FirstCrackRuntimeSnapshot:
         self.active_session_id = session.id
         self.started_sessions.append(session.id)
+        self.started_session_objects.append(session)
         return self.snapshot()
 
     def process_available_windows(
@@ -5014,6 +5020,11 @@ class FakeFirstCrackRuntime:
     def stop_for_session(self, session_id: str, *, reason: str) -> FirstCrackRuntimeSnapshot:
         self.stopped_sessions.append(session_id)
         self.reason = reason
+        return self.snapshot()
+
+    def note_operator_first_crack(self, session_id: str) -> FirstCrackRuntimeSnapshot:
+        """Model the #269 port: an operator mark keeps capture and scoring running."""
+        self.operator_marked_sessions.append(session_id)
         return self.snapshot()
 
     def finalise_for_session(self, session_id: str) -> tuple[str, str | None, bool]:
@@ -5772,3 +5783,32 @@ def test_cold_temperature_projection_schema_is_additive_and_closed() -> None:
         "malformed",
     ]
     assert "cold_temperature_projection" not in cast(list[str], schema.get("required", []))
+
+
+def test_start_hands_the_first_crack_runtime_the_live_session(tmp_path: Path) -> None:
+    """#269: the recorder must see charge and first crack, not a pre-charge copy."""
+    config_path = tmp_path / "audio.yaml"
+    config_path.write_text(
+        "\n".join(
+            [
+                "first_crack:",
+                "  mode: audio",
+                f"logging:\n  log_dir: {tmp_path / 'audio-logs'}",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    context = build_server_context(config_path=config_path)
+    runtime = FakeFirstCrackRuntime()
+    _set_first_crack_runtime(context, runtime)
+    server = create_mcp_server(config_path=config_path)
+    ctx = _ctx(context)
+
+    _call_tool(server, "start_roast_session", ctx)
+    _call_tool(server, "mark_beans_added", ctx)
+    _call_tool(server, "mark_first_crack", ctx)
+
+    started = runtime.started_session_objects[0]
+    assert started is context.session_store.get_active_session()
+    assert started.beans_added_monotonic_seconds is not None
+    assert started.first_crack_monotonic_seconds is not None
