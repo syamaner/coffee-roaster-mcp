@@ -5107,7 +5107,10 @@ def test_get_roast_state_exposes_first_crack_statuses(tmp_path: Path) -> None:
         detected_state.first_crack_status.detected_monotonic_seconds
         == detected.event.monotonic_seconds
     )
-    assert audio_runtime.stopped_sessions == [audio_start.session.session_id]
+    # #269: an operator mark must not stop capture or recording; the runtime
+    # keeps scoring as evidence until the session's normal stop.
+    assert audio_runtime.stopped_sessions == []
+    assert audio_runtime.operator_marked_sessions == [audio_start.session.session_id]
 
     audio_unavailable_config_path = tmp_path / "audio-unavailable.yaml"
     audio_unavailable_config_path.write_text(
@@ -9436,6 +9439,7 @@ class FakeFirstCrackRuntime:
         self.processed_sessions: list[str] = []
         self.processed_after_drop_sessions: list[bool] = []
         self.stopped_sessions: list[str] = []
+        self.operator_marked_sessions: list[str] = []
         self.discarded_sessions: list[str] = []
 
     def start_for_session(self, session: RoastSession) -> FirstCrackRuntimeSnapshot:
@@ -9534,6 +9538,11 @@ class FakeFirstCrackRuntime:
     def stop_for_session(self, session_id: str, *, reason: str) -> FirstCrackRuntimeSnapshot:
         self.stopped_sessions.append(session_id)
         self.reason = reason
+        return self.snapshot()
+
+    def note_operator_first_crack(self, session_id: str) -> FirstCrackRuntimeSnapshot:
+        """Model the #269 port: an operator mark keeps capture and scoring running."""
+        self.operator_marked_sessions.append(session_id)
         return self.snapshot()
 
     def stop_after_failed_start(self, session_id: str, *, reason: str) -> None:
