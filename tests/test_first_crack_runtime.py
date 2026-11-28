@@ -5807,3 +5807,58 @@ def test_detector_failure_without_a_mark_still_faults() -> None:
 
     assert snapshot.status == "faulted"
     assert pipeline.stopped is True
+
+
+def test_evidence_confirmation_logs_the_model_onset(tmp_path: Path) -> None:
+    """#269: the model's own onset and confirmation are logged on its confirming row."""
+    import json
+
+    clock = ClockHarness()
+    store = RoastSessionStore(
+        utc_now=clock.utc_now,
+        monotonic_now=clock.monotonic_now,
+        default_log_dir=tmp_path / "roasts",
+    )
+    session = store.start_session()
+    backend = MockDetectorBackend(
+        (
+            FirstCrackDetectorOutput(confirmed=False, confidence=0.3),
+            FirstCrackDetectorOutput(confirmed=True, confidence=0.97),
+        )
+    )
+    pipeline = FakeAudioPipeline()
+    runtime = FirstCrackSessionRuntime(
+        config=AppConfig(first_crack=FirstCrackConfig(mode="audio", revision="v0.1.0")),
+        audio_pipeline_factory=lambda _: pipeline,
+        detector_adapter_factory=lambda config: build_first_crack_detector_adapter(
+            config,
+            _resolved_detector_artifacts(),
+            backend,
+        ),
+    )
+    runtime.start_for_session(session)
+    clock.monotonic_value = 505.0
+    store.record_event(session, "beans_added")
+    clock.monotonic_value = 509.0
+    store.record_event(session, "first_crack_detected", provenance="manual_mark")
+    runtime.note_operator_first_crack(session.id)
+
+    pipeline.add_window(_audio_window(sequence_number=1, started_at_monotonic_seconds=509.0))
+    pipeline.add_window(_audio_window(sequence_number=2, started_at_monotonic_seconds=510.0))
+    clock.monotonic_value = 512.0
+    runtime.process_available_windows(session_store=store, session=session)
+
+    rows = [
+        json.loads(line)
+        for path in (tmp_path / "roasts").rglob("*.jsonl")
+        for line in path.read_text(encoding="utf-8").splitlines()
+    ]
+    fc_rows = [row for row in rows if row["type"] == "fc_window"]
+    assert [row["confirmed"] for row in fc_rows] == [False, True]
+    assert "model_onset_session_seconds" not in fc_rows[0]
+    assert "model_confirmed_session_seconds" not in fc_rows[0]
+    # The confirming window starts at 510.0 and ends at 511.0; the session
+    # started at 500.0, so the model's onset and confirmation are 10 s and 11 s.
+    assert fc_rows[1]["model_onset_session_seconds"] == 10.0
+    assert fc_rows[1]["model_confirmed_session_seconds"] == 11.0
+    assert session.first_crack_monotonic_seconds == 9.0

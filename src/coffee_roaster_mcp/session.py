@@ -5634,6 +5634,8 @@ class RoastSessionStore:
         positive_window_count: int,
         confirmed: bool,
         fc_status: Literal["listening", "candidate", "confirmed"],
+        model_onset_session_seconds: float | None = None,
+        model_confirmed_session_seconds: float | None = None,
     ) -> None:
         """Record one per-window first-crack inference observation (#175).
 
@@ -5652,6 +5654,11 @@ class RoastSessionStore:
                 confirmation span after this window was processed.
             confirmed: Whether this window confirmed first crack.
             fc_status: Per-window status (`listening`, `candidate`, `confirmed`).
+            model_onset_session_seconds: #269 evidence only: the model's own
+                backdated first-crack onset, in session-elapsed seconds, on the
+                row that confirmed after an operator mark. Omitted otherwise.
+            model_confirmed_session_seconds: #269 evidence only: the model's
+                confirmation time in session-elapsed seconds, on the same row.
 
         Raises:
             SessionLifecycleError: If the session is not the latest active session.
@@ -5671,20 +5678,24 @@ class RoastSessionStore:
                 session.fc_max_positive_window_count = positive_window_count
             if confirmed:
                 session.fc_model_confirmed = True
-            _append_jsonl_log_row(
-                session,
-                {
-                    "session_id": session.id,
-                    "type": "fc_window",
-                    "recorded_at_utc": recorded_at_utc.isoformat(),
-                    "monotonic_seconds": monotonic_seconds,
-                    "window_sequence_number": window_sequence_number,
-                    "confidence": confidence,
-                    "positive_window_count": positive_window_count,
-                    "confirmed": confirmed,
-                    "fc_status": fc_status,
-                },
-            )
+            row: dict[str, object] = {
+                "session_id": session.id,
+                "type": "fc_window",
+                "recorded_at_utc": recorded_at_utc.isoformat(),
+                "monotonic_seconds": monotonic_seconds,
+                "window_sequence_number": window_sequence_number,
+                "confidence": confidence,
+                "positive_window_count": positive_window_count,
+                "confirmed": confirmed,
+                "fc_status": fc_status,
+            }
+            # #269: additive keys, present only on an evidence-confirming row,
+            # so every other fc_window row keeps its existing shape.
+            if model_onset_session_seconds is not None:
+                row["model_onset_session_seconds"] = model_onset_session_seconds
+            if model_confirmed_session_seconds is not None:
+                row["model_confirmed_session_seconds"] = model_confirmed_session_seconds
+            _append_jsonl_log_row(session, row)
 
     def record_first_crack_detection_snapshot(
         self,

@@ -4962,8 +4962,20 @@ def _start_first_crack_runtime(
     *,
     session: RoastSession,
 ) -> None:
-    """Start first-crack runtime preparation for a newly created session."""
-    server_context.first_crack_runtime.start_for_session(session)
+    """Start first-crack runtime preparation for a newly created session.
+
+    #269: start-up callers hold a read snapshot taken before charge, but under
+    automatic authority the recorder reads charge and first-crack times from
+    this session when it closes. Hand the runtime the live store session so the
+    recording sidecar's milestones are filled; manual authority keeps its
+    existing observer composition unchanged.
+    """
+    runtime_session = session
+    if server_context.config.first_crack.event_authority == "automatic":
+        live_session = server_context.session_store.get_active_session()
+        if live_session is not None and live_session.id == session.id:
+            runtime_session = live_session
+    server_context.first_crack_runtime.start_for_session(runtime_session)
 
 
 def _exact_normal_drop_capable(server_context: ServerContext) -> bool:

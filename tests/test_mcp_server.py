@@ -17882,3 +17882,32 @@ def test_telemetry_sampler_stopping_generation_keeps_replacement_active() -> Non
     finally:
         release_first.set()
         sampler.shutdown()
+
+
+def test_start_hands_the_first_crack_runtime_the_live_session(tmp_path: Path) -> None:
+    """#269: the recorder must see charge and first crack, not a pre-charge copy."""
+    config_path = tmp_path / "audio.yaml"
+    config_path.write_text(
+        "\n".join(
+            [
+                "first_crack:",
+                "  mode: audio",
+                f"logging:\n  log_dir: {tmp_path / 'audio-logs'}",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    context = build_server_context(config_path=config_path)
+    runtime = FakeFirstCrackRuntime()
+    _set_first_crack_runtime(context, runtime)
+    server = create_mcp_server(config_path=config_path)
+    ctx = _ctx(context)
+
+    _call_tool(server, "start_roast_session", ctx)
+    _call_tool(server, "mark_beans_added", ctx)
+    _call_tool(server, "mark_first_crack", ctx)
+
+    started = runtime.started_session_objects[0]
+    assert started is context.session_store.get_active_session()
+    assert started.beans_added_monotonic_seconds is not None
+    assert started.first_crack_monotonic_seconds is not None

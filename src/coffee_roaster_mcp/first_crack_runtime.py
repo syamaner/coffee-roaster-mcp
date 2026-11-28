@@ -1616,6 +1616,7 @@ class FirstCrackSessionRuntime:
         except Exception as exc:  # noqa: BLE001 - detector backends vary.
             self._stop_evidence_scoring_locked(exc)
             return None
+        event = observation.event
         session_store.record_first_crack_window_observation(
             session,
             window_sequence_number=observation.window_sequence_number,
@@ -1623,6 +1624,16 @@ class FirstCrackSessionRuntime:
             positive_window_count=observation.positive_window_count,
             confirmed=observation.confirmed,
             fc_status=observation.fc_status,
+            model_onset_session_seconds=(
+                None
+                if event is None
+                else event.detected_at_monotonic_seconds - session.monotonic_start
+            ),
+            model_confirmed_session_seconds=(
+                None
+                if event is None
+                else event.confirmed_at_monotonic_seconds - session.monotonic_start
+            ),
         )
         return observation.confirmed
 
