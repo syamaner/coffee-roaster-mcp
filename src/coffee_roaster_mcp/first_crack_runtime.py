@@ -388,7 +388,6 @@ class FirstCrackSessionRuntime:
             evidence_scored = 0
             try:
                 for window in pipeline.drain_windows(max_windows=drain_limit):
-                    self._processed_window_count += 1
                     if _operator_marked_first_crack(session):
                         # #269: the operator's mark is the first-crack event.
                         # The model keeps listening as evidence only: its
@@ -403,6 +402,7 @@ class FirstCrackSessionRuntime:
                         if evidence_scored >= _OPERATOR_MARK_EVIDENCE_DRAIN_LIMIT:
                             break
                         evidence_scored += 1
+                        self._processed_window_count += 1
                         outcome = self._observe_after_operator_mark_locked(
                             session_store=session_store,
                             session=session,
@@ -417,6 +417,7 @@ class FirstCrackSessionRuntime:
                             self._inference_stopped = True
                             break
                         continue
+                    self._processed_window_count += 1
                     result = integrate_first_crack_window_with_session(
                         config=self._config.first_crack,
                         adapter=adapter,
@@ -909,24 +910,30 @@ class FirstCrackSessionRuntime:
             self._stop_evidence_scoring_locked(exc)
             return None
         event = observation.event
-        session_store.record_first_crack_window_observation(
-            session,
-            window_sequence_number=observation.window_sequence_number,
-            confidence=observation.confidence,
-            positive_window_count=observation.positive_window_count,
-            confirmed=observation.confirmed,
-            fc_status=observation.fc_status,
-            model_onset_session_seconds=(
-                None
-                if event is None
-                else event.detected_at_monotonic_seconds - session.monotonic_start
-            ),
-            model_confirmed_session_seconds=(
-                None
-                if event is None
-                else event.confirmed_at_monotonic_seconds - session.monotonic_start
-            ),
-        )
+        try:
+            session_store.record_first_crack_window_observation(
+                session,
+                window_sequence_number=observation.window_sequence_number,
+                confidence=observation.confidence,
+                positive_window_count=observation.positive_window_count,
+                confirmed=observation.confirmed,
+                fc_status=observation.fc_status,
+                model_onset_session_seconds=(
+                    None
+                    if event is None
+                    else round(event.detected_at_monotonic_seconds - session.monotonic_start, 6)
+                ),
+                model_confirmed_session_seconds=(
+                    None
+                    if event is None
+                    else round(event.confirmed_at_monotonic_seconds - session.monotonic_start, 6)
+                ),
+            )
+        except SessionLifecycleError:
+            # The session is ending under this poll; its own stop finalises
+            # capture. Stop scoring rather than fault and cut the recording.
+            self._inference_stopped = True
+            return None
         return observation.confirmed
 
     def _stop_evidence_scoring_locked(self, exc: Exception) -> None:
@@ -1339,7 +1346,7 @@ def _uses_detector_paced_wav_replay(config: AudioConfig) -> bool:
     return config.source == "wav" and config.replay_mode == "detector_paced"
 
 
-_OPERATOR_MARK_EVIDENCE_DRAIN_LIMIT = 2
+_OPERATOR_MARK_EVIDENCE_DRAIN_LIMIT = 1
 _OPERATOR_MARK_CONFIRMED_REASON = (
     "Audio detection confirmed first crack after the operator mark; "
     "the operator mark stays the first-crack event."
