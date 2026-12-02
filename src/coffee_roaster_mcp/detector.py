@@ -583,6 +583,52 @@ def integrate_first_crack_window_with_session(
         Timeline integration result for confirmed output, or `None` when the
         mode is not audio or the detector did not confirm first crack.
     """
+    observation = observe_first_crack_window(
+        config=config,
+        adapter=adapter,
+        session=session,
+        window=window,
+        adapter_call_observer=adapter_call_observer,
+    )
+    if observation is None:
+        return None
+    return apply_first_crack_window_observation(
+        session_store=session_store,
+        session=session,
+        window=window,
+        observation=observation,
+        max_future_seconds=max_future_seconds,
+        allow_future_timeline=allow_future_timeline,
+    )
+
+
+def observe_first_crack_window(
+    *,
+    config: FirstCrackConfig,
+    adapter: FirstCrackDetectorAdapter,
+    session: RoastSession,
+    window: AudioWindow,
+    adapter_call_observer: _AdapterCallObserver | None = None,
+) -> FirstCrackWindowObservation | None:
+    """Score one detector window without touching the session (#272).
+
+    This is the inference half of :func:`integrate_first_crack_window_with_session`:
+    the same mode, phase and pre-charge gates, then the adapter call. It never
+    writes to the session store, so a caller can run it without holding the
+    runtime state lock and apply the result afterwards.
+
+    Args:
+        config: First-crack runtime configuration.
+        adapter: Detector adapter that scores the window.
+        session: Session the window belongs to.
+        window: Audio window to score.
+        adapter_call_observer: Optional wrapper invoked only around the adapter
+            call after the mode and session gates pass.
+
+    Returns:
+        The adapter's observation, or `None` when the mode or session gates
+        skip the window.
+    """
     if config.mode != "audio":
         return None
     if not session.active or session.phase != "roasting":
@@ -625,6 +671,36 @@ def integrate_first_crack_window_with_session(
         if adapter_call_observer is None
         else adapter_call_observer(process_observation)
     )
+    return observation
+
+
+def apply_first_crack_window_observation(
+    *,
+    session_store: RoastSessionStore,
+    session: RoastSession,
+    window: AudioWindow,
+    observation: FirstCrackWindowObservation,
+    max_future_seconds: float | None = None,
+    allow_future_timeline: bool = False,
+) -> FirstCrackTimelineIntegrationResult | None:
+    """Record one scored window and write first crack if it confirmed (#272).
+
+    This is the session-write half of
+    :func:`integrate_first_crack_window_with_session`.
+
+    Args:
+        session_store: Authoritative one-session mutation boundary.
+        session: Active roast session to update.
+        window: The scored (confirming, when confirmed) window.
+        observation: The adapter's observation for ``window``.
+        max_future_seconds: Optional override for future detector timestamps.
+        allow_future_timeline: Whether to preserve detector timestamps that are
+            ahead of wall-clock elapsed time (detector-paced replay only).
+
+    Returns:
+        Timeline integration result for confirmed output, or `None` when the
+        detector did not confirm first crack.
+    """
     session_store.record_first_crack_window_observation(
         session,
         window_sequence_number=observation.window_sequence_number,

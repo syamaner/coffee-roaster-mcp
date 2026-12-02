@@ -2552,7 +2552,15 @@ def test_finalisation_fence_session_error_preserves_live_capture_handles(
         config=AppConfig(first_crack=FirstCrackConfig(mode="audio", revision="v0.1.0")),
         audio_pipeline_factory=lambda _: pipeline,
         detector_adapter_factory=lambda config: build_first_crack_detector_adapter(
-            config, _resolved_detector_artifacts(), MockDetectorBackend(())
+            config,
+            _resolved_detector_artifacts(),
+            # #272: the model call now runs before the (patched) session write.
+            MockDetectorBackend(
+                (
+                    FirstCrackDetectorOutput(confirmed=False, confidence=0.1),
+                    FirstCrackDetectorOutput(confirmed=False, confidence=0.1),
+                )
+            ),
         ),
     )
     runtime.start_for_session(session)
@@ -2562,7 +2570,8 @@ def test_finalisation_fence_session_error_preserves_live_capture_handles(
     def fenced_write(**_kwargs: object) -> None:
         raise SessionLifecycleError("Session finalisation is in progress.")
 
-    monkeypatch.setattr(runtime_module, "integrate_first_crack_window_with_session", fenced_write)
+    # #272: the session write is the apply half of window integration.
+    monkeypatch.setattr(runtime_module, "apply_first_crack_window_observation", fenced_write)
     snapshot = runtime.process_available_windows(session_store=store, session=session)
     assert snapshot.status == "pending", snapshot.reason
     assert snapshot.audio_running is True
@@ -5661,7 +5670,9 @@ def test_operator_mark_scoring_stops_when_drop_lands_mid_drain() -> None:
 
     snapshot = runtime.process_available_windows(session_store=store, session=session)
 
-    assert pipeline.drain_limits[-1] is None
+    # #272: windows are drained one at a time, so the mark and drop are seen
+    # before the next window is taken.
+    assert pipeline.drain_limits[-1] == 1
     assert [window.sequence_number for window in backend.windows] == [1]
     assert session.fc_model_confirmed is False
     assert snapshot.status == "pending"
@@ -5767,7 +5778,9 @@ def test_evidence_budget_applies_when_the_mark_lands_mid_poll() -> None:
 
     # Window 1 ran on the live path before the mark; then at most one evidence
     # window. Drained but unscored windows are not counted as processed.
-    assert pipeline.drain_limits[-1] is None
+    # #272: windows are drained one at a time, so the mark and drop are seen
+    # before the next window is taken.
+    assert pipeline.drain_limits[-1] == 1
     assert [window.sequence_number for window in backend.windows] == [1, 2]
     assert snapshot.processed_window_count == 2
 
@@ -5891,3 +5904,285 @@ def test_store_error_during_evidence_scoring_keeps_the_recording(
     assert pipeline.stopped is False
     assert snapshot.audio_running is True
     assert len(backend.windows) == 1
+
+
+# --- #272: background scoring keeps inference off the state-read path -------------
+
+
+def _wait_until(predicate: Callable[[], bool], timeout_seconds: float = 5.0) -> bool:
+    import time as _time
+
+    deadline = _time.monotonic() + timeout_seconds
+    while _time.monotonic() < deadline:
+        if predicate():
+            return True
+        _time.sleep(0.01)
+    return predicate()
+
+
+def _gated_backend(
+    outputs: Sequence[FirstCrackDetectorOutput],
+) -> tuple[_SideEffectBackend, Event, Event]:
+    """A detector whose first call blocks until released, like a slow Pi model call."""
+    entered, release = Event(), Event()
+
+    def gate(call_count: int) -> None:
+        if call_count == 1:
+            entered.set()
+            assert release.wait(5.0)
+
+    return _SideEffectBackend(outputs, gate), entered, release
+
+
+def test_background_scoring_never_makes_a_state_read_wait_on_inference() -> None:
+    """#272: while the model is scoring a window, a state read returns at once,
+    and the worker records the window's observation when the model returns."""
+    import time as _time
+
+    backend, entered, release = _gated_backend(
+        (FirstCrackDetectorOutput(confirmed=False, confidence=0.2),)
+    )
+    clock, store, session, pipeline, runtime = _runtime_with_backend(backend)
+    runtime.set_background_scoring(enabled=True)
+    pipeline.add_window(_audio_window(sequence_number=1, started_at_monotonic_seconds=506.0))
+    clock.monotonic_value = 509.0
+
+    runtime.process_available_windows(session_store=store, session=session)
+    assert entered.wait(5.0)
+    started = _time.monotonic()
+    during = runtime.process_available_windows(session_store=store, session=session)
+    snapshot = runtime.snapshot()
+    waited = _time.monotonic() - started
+    release.set()
+
+    assert waited < 0.5
+    assert during.status == "pending" and snapshot.status == "pending"
+    assert _wait_until(lambda: session.fc_window_count == 1)
+    assert runtime.snapshot().processed_window_count == 1
+    runtime.stop_for_session(session.id, reason="test complete")
+
+
+def test_stop_never_waits_on_inference_and_drops_the_late_result() -> None:
+    """#272: a stop (drop or e-stop) while the model is scoring returns at
+    once; the result that comes back afterwards is discarded unwritten."""
+    import time as _time
+
+    backend, entered, release = _gated_backend(
+        (FirstCrackDetectorOutput(confirmed=True, confidence=0.99),)
+    )
+    clock, store, session, pipeline, runtime = _runtime_with_backend(backend)
+    runtime.set_background_scoring(enabled=True)
+    pipeline.add_window(_audio_window(sequence_number=1, started_at_monotonic_seconds=506.0))
+    clock.monotonic_value = 509.0
+    runtime.process_available_windows(session_store=store, session=session)
+    assert entered.wait(5.0)
+    worker = runtime._scoring_thread  # pyright: ignore[reportPrivateUsage]
+    assert worker is not None
+
+    started = _time.monotonic()
+    stopped = runtime.stop_for_session(session.id, reason="beans dropped")
+    waited = _time.monotonic() - started
+    release.set()
+    worker.join(5.0)
+
+    assert waited < 0.5
+    assert not worker.is_alive()
+    assert session.fc_window_count == 0
+    assert session.first_crack_monotonic_seconds is None
+    assert stopped.status != "faulted" and runtime.snapshot().status != "faulted"
+
+
+def test_background_scoring_detector_failure_faults_closed() -> None:
+    """#272: a model failure on the worker faults the runtime exactly as the
+    in-poll path does (no operator mark yet)."""
+    backend = _FailingBackend()
+    clock, store, session, pipeline, runtime = _runtime_with_backend(backend)
+    runtime.set_background_scoring(enabled=True)
+    pipeline.add_window(_audio_window(sequence_number=1, started_at_monotonic_seconds=506.0))
+    clock.monotonic_value = 509.0
+
+    runtime.process_available_windows(session_store=store, session=session)
+
+    assert _wait_until(lambda: runtime.snapshot().status == "faulted")
+    reason = runtime.snapshot().reason
+    assert reason is not None and reason.startswith("First-crack detection failed")
+
+
+def test_background_scoring_worker_crash_faults_closed(monkeypatch: pytest.MonkeyPatch) -> None:
+    """#272: an unexpected error in the worker loop itself fails closed."""
+    backend, _entered, _release = _gated_backend(())
+    clock, store, session, _pipeline, runtime = _runtime_with_backend(backend)
+    runtime.set_background_scoring(enabled=True)
+
+    def broken_step(**_kwargs: object) -> bool:
+        raise RuntimeError("worker bug")
+
+    monkeypatch.setattr(runtime, "_score_one_window", broken_step)
+    clock.monotonic_value = 509.0
+    runtime.process_available_windows(session_store=store, session=session)
+
+    assert _wait_until(lambda: runtime.snapshot().status == "faulted")
+    assert runtime.snapshot().reason == "First-crack scoring failed: RuntimeError: worker bug"
+
+
+def test_background_scoring_reuses_a_running_worker() -> None:
+    """#272: later polls wake the running worker instead of starting another."""
+    backend, entered, release = _gated_backend(
+        (
+            FirstCrackDetectorOutput(confirmed=False, confidence=0.2),
+            FirstCrackDetectorOutput(confirmed=False, confidence=0.2),
+        )
+    )
+    clock, store, session, pipeline, runtime = _runtime_with_backend(backend)
+    runtime.set_background_scoring(enabled=True)
+    pipeline.add_window(_audio_window(sequence_number=1, started_at_monotonic_seconds=506.0))
+    clock.monotonic_value = 509.0
+    runtime.process_available_windows(session_store=store, session=session)
+    assert entered.wait(5.0)
+    first = runtime._scoring_thread  # pyright: ignore[reportPrivateUsage]
+
+    pipeline.add_window(_audio_window(sequence_number=2, started_at_monotonic_seconds=507.0))
+    runtime.process_available_windows(session_store=store, session=session)
+    second = runtime._scoring_thread  # pyright: ignore[reportPrivateUsage]
+    release.set()
+
+    assert first is second
+    assert _wait_until(lambda: session.fc_window_count == 2)
+    runtime.stop_for_session(session.id, reason="test complete")
+    assert first is not None
+    first.join(5.0)
+    assert not first.is_alive()
+
+
+def test_background_scoring_does_not_start_a_worker_when_processing_is_gated() -> None:
+    """#272: no worker is started for a session the runtime does not own."""
+    backend, _entered, _release = _gated_backend(())
+    _clock, store, _session, _pipeline, runtime = _runtime_with_backend(backend)
+    runtime.set_background_scoring(enabled=True)
+    other = RoastSessionStore().start_session()
+
+    runtime.process_available_windows(session_store=store, session=other)
+
+    assert runtime._scoring_thread is None  # pyright: ignore[reportPrivateUsage]
+
+
+def test_detector_paced_replay_scores_in_the_poll_even_with_background_scoring() -> None:
+    """#272: replay keeps its deterministic one-window-per-poll scoring."""
+    clock = ClockHarness()
+    store = RoastSessionStore(utc_now=clock.utc_now, monotonic_now=clock.monotonic_now)
+    session = store.start_session()
+    backend = MockDetectorBackend(
+        (
+            FirstCrackDetectorOutput(confirmed=False),
+            FirstCrackDetectorOutput(confirmed=True, confidence=0.94),
+        )
+    )
+    pipeline = FakeAudioPipeline(
+        (
+            _audio_window(sequence_number=1, started_at_monotonic_seconds=505.0),
+            _audio_window(sequence_number=2, started_at_monotonic_seconds=506.0),
+        )
+    )
+    runtime = FirstCrackSessionRuntime(
+        config=AppConfig(
+            first_crack=FirstCrackConfig(mode="audio", revision="v0.1.0"),
+            audio=AudioConfig(
+                source="wav", wav_path=Path("replay.wav"), replay_mode="detector_paced"
+            ),
+        ),
+        audio_pipeline_factory=lambda _: pipeline,
+        detector_adapter_factory=lambda config: build_first_crack_detector_adapter(
+            config, _resolved_detector_artifacts(), backend
+        ),
+    )
+    runtime.set_background_scoring(enabled=True)
+    runtime.start_for_session(session)
+    clock.monotonic_value = 505.0
+    store.record_event(session, "beans_added")
+    clock.monotonic_value = 510.0
+
+    pending = runtime.process_available_windows(session_store=store, session=session)
+    detected = runtime.process_available_windows(session_store=store, session=session)
+
+    assert (pending.status, detected.status) == ("pending", "detected")
+    assert runtime._scoring_thread is None  # pyright: ignore[reportPrivateUsage]
+
+
+def test_after_drop_scoring_waits_for_the_worker_instead_of_running_alongside() -> None:
+    """#272: the post-drop drain (#191) takes the inference lock, so it never
+    calls the model while the worker is mid-call, and it does not deadlock."""
+    backend, entered, release = _gated_backend(
+        (
+            FirstCrackDetectorOutput(confirmed=False, confidence=0.2),
+            FirstCrackDetectorOutput(confirmed=False, confidence=0.2),
+        )
+    )
+    clock, store, session, pipeline, runtime = _runtime_with_backend(backend)
+    runtime.set_background_scoring(enabled=True)
+    pipeline.add_window(_audio_window(sequence_number=1, started_at_monotonic_seconds=506.0))
+    clock.monotonic_value = 509.0
+    runtime.process_available_windows(session_store=store, session=session)
+    assert entered.wait(5.0)
+    pipeline.add_window(_audio_window(sequence_number=2, started_at_monotonic_seconds=507.0))
+    clock.monotonic_value = 512.0
+    store.record_event(session, "beans_dropped")
+
+    after_drop = Thread(
+        target=lambda: runtime.process_pending_windows_after_drop(
+            session_store=store, session=session
+        )
+    )
+    after_drop.start()
+    after_drop.join(0.3)
+    blocked = after_drop.is_alive()
+    calls_while_blocked = len(backend.windows)
+    release.set()
+    after_drop.join(5.0)
+
+    assert blocked
+    assert calls_while_blocked == 1
+    assert not after_drop.is_alive()
+    runtime.stop_for_session(session.id, reason="test complete")
+
+
+def test_a_window_skipped_by_the_session_gate_mid_call_writes_nothing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#272: if the session leaves roasting between the drain and the model
+    call (the observe gate returns nothing), scoring stops without a write."""
+    import coffee_roaster_mcp.first_crack_runtime as runtime_module
+
+    backend, _entered, _release = _gated_backend(())
+    clock, store, session, pipeline, runtime = _runtime_with_backend(backend)
+
+    def skipped(**_kwargs: object) -> None:
+        return None
+
+    monkeypatch.setattr(runtime_module, "observe_first_crack_window", skipped)
+    pipeline.add_window(_audio_window(sequence_number=1, started_at_monotonic_seconds=506.0))
+    clock.monotonic_value = 509.0
+
+    snapshot = runtime.process_available_windows(session_store=store, session=session)
+
+    assert snapshot.status == "pending"
+    assert session.fc_window_count == 0
+
+
+def test_a_capture_error_from_the_model_call_faults(monkeypatch: pytest.MonkeyPatch) -> None:
+    """#272: the split model call keeps the capture-error fault handling."""
+    import coffee_roaster_mcp.first_crack_runtime as runtime_module
+
+    backend, _entered, _release = _gated_backend(())
+    clock, store, session, pipeline, runtime = _runtime_with_backend(backend)
+
+    def capture_failed(**_kwargs: object) -> None:
+        raise AudioCaptureError("device vanished")
+
+    monkeypatch.setattr(runtime_module, "observe_first_crack_window", capture_failed)
+    pipeline.add_window(_audio_window(sequence_number=1, started_at_monotonic_seconds=506.0))
+    clock.monotonic_value = 509.0
+
+    snapshot = runtime.process_available_windows(session_store=store, session=session)
+
+    assert snapshot.status == "faulted"
+    assert snapshot.reason == "First-crack detection failed: device vanished"

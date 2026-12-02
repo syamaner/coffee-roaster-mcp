@@ -8,7 +8,7 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from threading import Lock, RLock
+from threading import Event, Lock, RLock, Thread
 from typing import Literal, Protocol
 
 from pydantic import ValidationError
@@ -41,8 +41,9 @@ from coffee_roaster_mcp.detector import (
     FirstCrackDetectorAdapter,
     FirstCrackDetectorError,
     FirstCrackWindowObservation,
+    apply_first_crack_window_observation,
     build_released_onnx_first_crack_detector_adapter,
-    integrate_first_crack_window_with_session,
+    observe_first_crack_window,
 )
 from coffee_roaster_mcp.first_crack_observation import ClockMapping, ObservationSnapshot, absent
 from coffee_roaster_mcp.first_crack_observer import (
@@ -191,6 +192,7 @@ class FirstCrackSessionRuntime:
         session_is_retained: Callable[[str], bool] | None = None,
         capture_evidence: CaptureEvidencePublisher | None = None,
         event_domain_mapped: bool = True,
+        background_scoring: bool = False,
     ) -> None:
         """Initialize a session-owned first-crack runtime.
 
@@ -205,8 +207,19 @@ class FirstCrackSessionRuntime:
             session_is_retained: Optional read-only consumer membership capability.
                 Called only at admission/history lookup, outside feature locks;
                 omitted means current-session-only diagnostic retention.
+            background_scoring: #272: score live-capture windows on a worker
+                thread so state reads and roaster commands never wait on model
+                inference. Detector-paced WAV replay always scores in the poll.
         """
         self._config = config
+        self._background_scoring = background_scoring
+        # #272: lock order is _inference_lock, then _lock. Inference (the slow
+        # model call) runs under _inference_lock only, so a state read or a
+        # command that takes _lock never waits on it.
+        self._inference_lock = Lock()
+        self._scoring_thread: Thread | None = None
+        self._scoring_wakeup = Event()
+        self._scoring_generation = 0
         self._observer: FirstCrackObserver | None = None
         self._admitted_observer: tuple[str, int] | None = None
         self._refused_observation: ObservationSnapshot | None = None
@@ -297,6 +310,16 @@ class FirstCrackSessionRuntime:
                 pass
             else:
                 coordinator()
+
+    def set_background_scoring(self, *, enabled: bool) -> None:
+        """Choose worker-thread scoring for live capture (#272).
+
+        Args:
+            enabled: Whether live-capture windows are scored on a worker thread
+                instead of inside the state-read poll.
+        """
+        with self._lock:
+            self._background_scoring = enabled
 
     def set_event_domain_mapped(self, *, event_domain_mapped: bool) -> None:
         """Set the private assembly-time relationship between events and capture."""
@@ -961,111 +984,314 @@ class FirstCrackSessionRuntime:
         session_store: RoastSessionStore,
         session: RoastSession,
     ) -> FirstCrackRuntimeSnapshot:
-        """Process queued detector windows for the owning active roast session."""
+        """Process queued detector windows for the owning active roast session.
+
+        #272: with background scoring on and live capture, this never runs
+        inference itself. It makes sure the scoring worker is running and
+        returns the current snapshot, so a state read never waits on the model.
+        Detector-paced WAV replay, and runtimes built without background
+        scoring, score in this call as before.
+        """
         if self._config.first_crack.event_authority == "manual":
             # Periodic foreground processing may propagate charge, but cannot
             # bypass the exact one-shot human-mark publication claim.
             self.notify_human_mark(session, allow_human=False)
             return self.snapshot()
+        if self._background_scoring and not _uses_detector_paced_wav_replay(self._config.audio):
+            self._ensure_scoring_worker(session_store=session_store, session=session)
+            return self.snapshot()
+        replay = _uses_detector_paced_wav_replay(self._config.audio)
+        scored = 0
+        evidence_scored = 0
+        while True:
+            if replay and scored >= 1:
+                break
+            marked = _operator_marked_first_crack(session)
+            if marked and evidence_scored >= _OPERATOR_MARK_EVIDENCE_DRAIN_LIMIT:
+                # #269: bound the evidence scoring done inside one poll.
+                break
+            if not self._score_one_window(session_store=session_store, session=session):
+                break
+            scored += 1
+            if marked:
+                evidence_scored += 1
+        return self.snapshot()
+
+    def _ensure_scoring_worker(
+        self,
+        *,
+        session_store: RoastSessionStore,
+        session: RoastSession,
+    ) -> None:
+        """Start (or wake) the background scoring worker for a session (#272).
+
+        Args:
+            session_store: Authoritative session store the worker writes to.
+            session: Active session whose windows the worker scores.
+        """
         with self._lock:
             if not self._can_process_locked(session):
-                return self.snapshot()
+                return
+            thread = self._scoring_thread
+            if thread is not None and thread.is_alive():
+                self._scoring_wakeup.set()
+                return
+            worker = Thread(
+                target=self._run_scoring_worker,
+                kwargs={
+                    "session_store": session_store,
+                    "session": session,
+                    "generation": self._scoring_generation,
+                },
+                name="first-crack-scoring",
+                daemon=True,
+            )
+            self._scoring_thread = worker
+            worker.start()
 
-            pipeline = self._pipeline
-            adapter = self._adapter
-            if pipeline is None or adapter is None:
-                return self.snapshot()
+    def _run_scoring_worker(
+        self,
+        *,
+        session_store: RoastSessionStore,
+        session: RoastSession,
+        generation: int,
+    ) -> None:
+        """Score queued windows until the session or its scoring ends (#272).
 
-            capture_snapshot = pipeline.snapshot()
-            self._last_capture_snapshot = capture_snapshot
-            if capture_snapshot.latest_error is not None:
-                self._mark_faulted_locked(f"Audio capture failed: {capture_snapshot.latest_error}")
-                return self.snapshot()
+        Args:
+            session_store: Authoritative session store for observations.
+            session: Session whose windows are scored.
+            generation: Scoring generation this worker belongs to; a stop bumps
+                it, so a worker outliving its session exits without writing.
+        """
+        try:
+            while True:
+                with self._lock:
+                    if generation != self._scoring_generation or not self._can_process_locked(
+                        session
+                    ):
+                        return
+                if self._score_one_window(session_store=session_store, session=session):
+                    continue
+                self._scoring_wakeup.wait(timeout=_SCORING_IDLE_WAIT_SECONDS)
+                self._scoring_wakeup.clear()
+        except Exception as exc:  # noqa: BLE001 - fail closed like the in-poll path.
+            with self._lock:
+                if generation == self._scoring_generation and self._status == "pending":
+                    self._mark_faulted_locked(
+                        f"First-crack scoring failed: {type(exc).__name__}: {exc}"
+                    )
+        finally:
+            with self._lock:
+                if self._scoring_thread is not None and generation == self._scoring_generation:
+                    self._scoring_thread = None
 
-            drain_limit = 1 if _uses_detector_paced_wav_replay(self._config.audio) else None
-            if drain_limit is None and _operator_marked_first_crack(session):
-                # #269: evidence scoring runs in development, close to drop and
-                # e-stop; bound the inference done in one poll. Unscored
-                # windows drop harmlessly from the bounded queue (#181).
-                drain_limit = _OPERATOR_MARK_EVIDENCE_DRAIN_LIMIT
-            evidence_scored = 0
+    def _score_one_window(
+        self,
+        *,
+        session_store: RoastSessionStore,
+        session: RoastSession,
+    ) -> bool:
+        """Drain, score and apply at most one window (#272).
+
+        The window is drained and the result applied under the state lock; the
+        model call in between holds only the inference lock. A result that
+        comes back after the session stopped, the scoring generation moved on,
+        or processing was otherwise gated off is discarded unwritten.
+
+        Args:
+            session_store: Authoritative session store for observations.
+            session: Session the window belongs to.
+
+        Returns:
+            Whether a window was scored and applied and scoring may continue.
+        """
+        with self._inference_lock:
+            with self._lock:
+                if not self._can_process_locked(session):
+                    return False
+                pipeline = self._pipeline
+                adapter = self._adapter
+                if pipeline is None or adapter is None:  # pragma: no cover - defensive
+                    # _can_process_locked requires status "pending", and every
+                    # start path that leaves these None sets "unavailable".
+                    return False
+                capture_snapshot = pipeline.snapshot()
+                self._last_capture_snapshot = capture_snapshot
+                if capture_snapshot.latest_error is not None:
+                    self._mark_faulted_locked(
+                        f"Audio capture failed: {capture_snapshot.latest_error}"
+                    )
+                    return False
+                windows = pipeline.drain_windows(max_windows=1)
+                if not windows:
+                    return False
+                window = windows[0]
+                marked = _operator_marked_first_crack(session)
+                if marked and not (
+                    session.active and session.phase == "development"
+                ):  # pragma: no cover - defensive
+                    # #269: evidence only in development, so drop clatter never
+                    # counts. _can_process_locked already requires this for a
+                    # marked session; kept in case that gate ever widens.
+                    return False
+                generation = self._scoring_generation
+                self._processed_window_count += 1
+            started_at = self._monotonic_now()
+            observation: FirstCrackWindowObservation | None = None
+            failure: Exception | None = None
             try:
-                for window in pipeline.drain_windows(max_windows=drain_limit):
-                    if _operator_marked_first_crack(session):
-                        # #269: the operator's mark is the first-crack event.
-                        # The model keeps listening as evidence only: its
-                        # confirmation is logged as an fc_window row and the
-                        # session's fc_model_confirmed flag, never as a second
-                        # timeline event. Score only while still in
-                        # development, so drop clatter never counts, and
-                        # within the per-poll budget even when the mark lands
-                        # after this poll began draining.
-                        if not (session.active and session.phase == "development"):
-                            break
-                        if evidence_scored >= _OPERATOR_MARK_EVIDENCE_DRAIN_LIMIT:
-                            break
-                        evidence_scored += 1
-                        self._processed_window_count += 1
-                        outcome = self._observe_after_operator_mark_locked(
-                            session_store=session_store,
-                            session=session,
-                            adapter=adapter,
-                            window=window,
-                        )
-                        if outcome is None:
-                            break
-                        if outcome:
-                            self._status = "detected"
-                            self._reason = _OPERATOR_MARK_CONFIRMED_REASON
-                            self._inference_stopped = True
-                            break
-                        continue
-                    self._processed_window_count += 1
-                    result = integrate_first_crack_window_with_session(
+                if marked:
+                    beans_added = session.beans_added_monotonic_seconds
+                    observation = adapter.process_window_observed(
+                        window,
+                        earliest_eligible_monotonic_seconds=(
+                            None if beans_added is None else session.monotonic_start + beans_added
+                        ),
+                    )
+                else:
+                    observation = observe_first_crack_window(
                         config=self._config.first_crack,
                         adapter=adapter,
-                        session_store=session_store,
                         session=session,
                         window=window,
-                        allow_future_timeline=_uses_detector_paced_wav_replay(self._config.audio),
-                        adapter_call_observer=self._time_adapter_call_locked,
                     )
-                    if result is not None:
-                        self._status = "detected"
-                        # #269: an operator mark that lands while this window is
-                        # being scored returns the existing manual event here.
-                        self._reason = (
-                            _OPERATOR_MARK_CONFIRMED_REASON
-                            if _operator_marked_first_crack(session)
-                            else "First crack was recorded by audio detection."
-                        )
-                        # #181: stop ONLY inference/draining at first crack — keep
-                        # the capture worker + recorder running so the recording
-                        # spans charge→session stop (not charge→FC). Nothing drains
-                        # the bounded window queue after this, so it fills and drops
-                        # harmlessly while the capture worker keeps teeing to the
-                        # WAVs. The pipeline finalises at stop_for_session.
-                        self._inference_stopped = True
-                        break
-            except SessionLifecycleError as exc:
-                if session_store.finalisation_blocks_session(session.id):
-                    return self.snapshot()
-                self._mark_faulted_locked(f"First-crack detection failed: {exc}")
-            except AudioCaptureError as exc:
-                self._mark_faulted_locked(f"First-crack detection failed: {exc}")
             except Exception as exc:  # noqa: BLE001 - detector backends vary.
-                if _operator_marked_first_crack(session):
-                    # #269: a mark that landed while this window was being
-                    # scored makes the verdict evidence only; keep recording.
-                    self._stop_evidence_scoring_locked(exc)
-                elif isinstance(exc, FirstCrackDetectorError):
-                    self._mark_faulted_locked(f"First-crack detection failed: {exc}")
-                else:
-                    self._mark_faulted_locked(
-                        f"First-crack detection failed: {type(exc).__name__}: {exc}"
+                failure = exc
+            with self._lock:
+                self._record_inference_duration_locked(started_at)
+                if generation != self._scoring_generation or not self._can_process_locked(session):
+                    return False
+                if failure is not None:
+                    self._handle_scoring_failure_locked(session_store, session, failure)
+                    return False
+                if observation is None:
+                    return False
+                try:
+                    if marked:
+                        return self._apply_evidence_locked(session_store, session, observation)
+                    return self._apply_observation_locked(
+                        session_store, session, window, observation
                     )
+                except Exception as exc:  # noqa: BLE001 - same handling as the model call.
+                    self._handle_scoring_failure_locked(session_store, session, exc)
+                    return False
 
-            return self.snapshot()
+    def _apply_observation_locked(
+        self,
+        session_store: RoastSessionStore,
+        session: RoastSession,
+        window: AudioWindow,
+        observation: FirstCrackWindowObservation,
+    ) -> bool:
+        """Record a scored window and handle a confirmation (#272).
+
+        Args:
+            session_store: Authoritative session store.
+            session: Session the window belongs to.
+            window: The scored window.
+            observation: Its observation.
+
+        Returns:
+            Whether scoring may continue (False once first crack is recorded).
+        """
+        result = apply_first_crack_window_observation(
+            session_store=session_store,
+            session=session,
+            window=window,
+            observation=observation,
+            allow_future_timeline=_uses_detector_paced_wav_replay(self._config.audio),
+        )
+        if result is None:
+            return True
+        self._status = "detected"
+        # #269: an operator mark that lands while this window is being scored
+        # returns the existing manual event here.
+        self._reason = (
+            _OPERATOR_MARK_CONFIRMED_REASON
+            if _operator_marked_first_crack(session)
+            else "First crack was recorded by audio detection."
+        )
+        # #181: stop ONLY inference/draining at first crack; capture and the
+        # recorder keep running to the session stop.
+        self._inference_stopped = True
+        return False
+
+    def _apply_evidence_locked(
+        self,
+        session_store: RoastSessionStore,
+        session: RoastSession,
+        observation: FirstCrackWindowObservation,
+    ) -> bool:
+        """Record a post-mark window as evidence only (#269, #272).
+
+        Args:
+            session_store: Authoritative session store.
+            session: Session whose first crack the operator marked.
+            observation: The scored window's observation.
+
+        Returns:
+            Whether scoring may continue (False once the model confirms).
+        """
+        event = observation.event
+        try:
+            session_store.record_first_crack_window_observation(
+                session,
+                window_sequence_number=observation.window_sequence_number,
+                confidence=observation.confidence,
+                positive_window_count=observation.positive_window_count,
+                confirmed=observation.confirmed,
+                fc_status=observation.fc_status,
+                model_onset_session_seconds=(
+                    None
+                    if event is None
+                    else round(event.detected_at_monotonic_seconds - session.monotonic_start, 6)
+                ),
+                model_confirmed_session_seconds=(
+                    None
+                    if event is None
+                    else round(event.confirmed_at_monotonic_seconds - session.monotonic_start, 6)
+                ),
+            )
+        except SessionLifecycleError:
+            # The session is ending; its own stop finalises capture. Stop
+            # scoring rather than fault and cut the recording.
+            self._inference_stopped = True
+            return False
+        if observation.confirmed:
+            self._status = "detected"
+            self._reason = _OPERATOR_MARK_CONFIRMED_REASON
+            self._inference_stopped = True
+            return False
+        return True
+
+    def _handle_scoring_failure_locked(
+        self,
+        session_store: RoastSessionStore,
+        session: RoastSession,
+        exc: Exception,
+    ) -> None:
+        """Apply the in-poll path's failure handling to a scoring failure.
+
+        Args:
+            session_store: Authoritative session store.
+            session: Session being scored.
+            exc: The failure from the model call or the session write.
+        """
+        if isinstance(exc, SessionLifecycleError):
+            if session_store.finalisation_blocks_session(session.id):
+                return
+            self._mark_faulted_locked(f"First-crack detection failed: {exc}")
+        elif isinstance(exc, AudioCaptureError):
+            self._mark_faulted_locked(f"First-crack detection failed: {exc}")
+        elif _operator_marked_first_crack(session):
+            # #269: a mark that landed while this window was being scored makes
+            # the verdict evidence only; keep recording.
+            self._stop_evidence_scoring_locked(exc)
+        elif isinstance(exc, FirstCrackDetectorError):
+            self._mark_faulted_locked(f"First-crack detection failed: {exc}")
+        else:
+            self._mark_faulted_locked(f"First-crack detection failed: {type(exc).__name__}: {exc}")
 
     def process_pending_windows_after_drop(
         self,
@@ -1128,7 +1354,8 @@ class FirstCrackSessionRuntime:
         if self._config.first_crack.event_authority == "manual":
             self.close_observation(session, reason="beans_dropped")
             return self.snapshot()
-        with self._lock:
+        # #272: lock order is _inference_lock then _lock; this path calls the model.
+        with self._inference_lock, self._lock:
             if not self._can_process_after_drop_locked(session):
                 return self.snapshot()
             # Detector-paced WAV replay drives windows one at a time on its own
@@ -1581,69 +1808,6 @@ class FirstCrackSessionRuntime:
         finally:
             self._record_inference_duration_locked(inference_started_at)
 
-    def _observe_after_operator_mark_locked(
-        self,
-        *,
-        session_store: RoastSessionStore,
-        session: RoastSession,
-        adapter: FirstCrackDetectorAdapter,
-        window: AudioWindow,
-    ) -> bool | None:
-        """Score one window after an operator mark, as evidence only (#269).
-
-        Applies the same pre-charge cutoff as the live integration path and
-        records the per-window observation, but never writes a first-crack
-        timeline event: the operator's mark already is that event.
-
-        Args:
-            session_store: Authoritative session store for the observation row.
-            session: Active session whose first crack the operator marked.
-            adapter: Detector adapter for this session.
-            window: Audio window to score.
-
-        Returns:
-            Whether this window confirmed first crack, or ``None`` when the
-            detector failed and evidence scoring stopped.
-        """
-        beans_added = session.beans_added_monotonic_seconds
-        earliest_eligible = None if beans_added is None else session.monotonic_start + beans_added
-        try:
-            observation = self._time_adapter_call_locked(
-                lambda: adapter.process_window_observed(
-                    window,
-                    earliest_eligible_monotonic_seconds=earliest_eligible,
-                )
-            )
-        except Exception as exc:  # noqa: BLE001 - detector backends vary.
-            self._stop_evidence_scoring_locked(exc)
-            return None
-        event = observation.event
-        try:
-            session_store.record_first_crack_window_observation(
-                session,
-                window_sequence_number=observation.window_sequence_number,
-                confidence=observation.confidence,
-                positive_window_count=observation.positive_window_count,
-                confirmed=observation.confirmed,
-                fc_status=observation.fc_status,
-                model_onset_session_seconds=(
-                    None
-                    if event is None
-                    else round(event.detected_at_monotonic_seconds - session.monotonic_start, 6)
-                ),
-                model_confirmed_session_seconds=(
-                    None
-                    if event is None
-                    else round(event.confirmed_at_monotonic_seconds - session.monotonic_start, 6)
-                ),
-            )
-        except SessionLifecycleError:
-            # The session is ending under this poll; its own stop finalises
-            # capture. Stop scoring rather than fault and cut the recording.
-            self._inference_stopped = True
-            return None
-        return observation.confirmed
-
     def _stop_evidence_scoring_locked(self, exc: Exception) -> None:
         """Stop scoring after an operator mark without touching capture (#269).
 
@@ -1719,6 +1883,11 @@ class FirstCrackSessionRuntime:
         self._stop_locked(reason="runtime fault")
 
     def _stop_locked(self, *, reason: str) -> None:
+        # #272: retire any scoring worker without waiting for it. A model call
+        # still in flight finds the generation moved on and discards its result.
+        self._scoring_generation += 1
+        self._scoring_thread = None
+        self._scoring_wakeup.set()
         pipeline = self._pipeline
         if pipeline is not None:
             try:
@@ -1757,7 +1926,18 @@ def build_first_crack_session_runtime(
     session_is_retained: Callable[[str], bool] | None = None,
     capture_evidence: CaptureEvidencePublisher | None = None,
 ) -> FirstCrackSessionRuntime:
-    """Build the configured session-owned first-crack runtime."""
+    """Build the configured session-owned first-crack runtime.
+
+    Args:
+        config: Application configuration.
+        audio_pipeline_factory: Optional test double for audio capture.
+        detector_adapter_factory: Optional test double for the detector adapter.
+        session_is_retained: Optional read-only consumer membership capability.
+        capture_evidence: Optional capture-evidence publisher.
+
+    Returns:
+        The runtime.
+    """
     return FirstCrackSessionRuntime(
         config=config,
         audio_pipeline_factory=audio_pipeline_factory,
@@ -2066,6 +2246,9 @@ def _uses_detector_paced_wav_replay(config: AudioConfig) -> bool:
 
 
 _OPERATOR_MARK_EVIDENCE_DRAIN_LIMIT = 1
+#: #272: how long the scoring worker sleeps when no window is queued before it
+#: looks again. Much shorter than a window hop, so it adds no detection lag.
+_SCORING_IDLE_WAIT_SECONDS = 0.05
 _OPERATOR_MARK_CONFIRMED_REASON = (
     "Audio detection confirmed first crack after the operator mark; "
     "the operator mark stays the first-crack event."

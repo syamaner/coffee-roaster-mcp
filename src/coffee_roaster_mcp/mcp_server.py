@@ -3196,6 +3196,10 @@ def build_server_context(
         config,
         session_is_retained=session_is_retained,
     )
+    if simulation_composition is None:
+        # #272: a live server scores on a worker so state reads, drops and
+        # e-stops never wait on inference; simulation keeps in-poll scoring.
+        first_crack_runtime.set_background_scoring(enabled=True)
     if simulation_composition is not None and simulation_composition.clock is not time.monotonic:
         first_crack_runtime.set_event_domain_mapped(event_domain_mapped=False)
     if simulation_composition is not None and config.first_crack.event_authority == "manual":
