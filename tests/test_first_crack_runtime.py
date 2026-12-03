@@ -6186,3 +6186,135 @@ def test_a_capture_error_from_the_model_call_faults(monkeypatch: pytest.MonkeyPa
 
     assert snapshot.status == "faulted"
     assert snapshot.reason == "First-crack detection failed: device vanished"
+
+
+def _drop_mid_inference(
+    window_start: float,
+    output: FirstCrackDetectorOutput,
+) -> tuple[RoastSessionStore, RoastSession, FirstCrackSessionRuntime, _SideEffectBackend]:
+    """Drop lands while the worker is scoring one window; then the drop path runs."""
+    backend, entered, release = _gated_backend((output,))
+    clock, store, session, pipeline, runtime = _runtime_with_backend(backend)
+    runtime.set_background_scoring(enabled=True)
+    pipeline.add_window(_audio_window(sequence_number=1, started_at_monotonic_seconds=window_start))
+    clock.monotonic_value = 509.0
+    runtime.process_available_windows(session_store=store, session=session)
+    assert entered.wait(5.0)
+    clock.monotonic_value = 512.0
+    store.record_event(session, "beans_dropped")
+    after_drop = Thread(
+        target=lambda: runtime.process_pending_windows_after_drop(
+            session_store=store, session=session
+        )
+    )
+    after_drop.start()
+    release.set()
+    after_drop.join(5.0)
+    assert not after_drop.is_alive()
+    return store, session, runtime, backend
+
+
+def test_a_confirming_window_scored_across_the_drop_is_recovered_not_discarded() -> None:
+    """#272 review (M1, #191): the window the worker was scoring when the drop
+    landed still reaches the post-drop rules: its confirmation becomes the
+    recovered recording milestone, never a timeline event."""
+    _store, session, runtime, backend = _drop_mid_inference(
+        506.0, FirstCrackDetectorOutput(confirmed=True, confidence=0.99)
+    )
+
+    assert [window.sequence_number for window in backend.windows] == [1]
+    assert session.first_crack_monotonic_seconds is None
+    assert session.fc_window_count == 1
+    assert runtime.snapshot().status == "detected"
+    assert runtime._recovered_first_crack_holder  # noqa: SLF001 # pyright: ignore[reportPrivateUsage]
+
+
+def test_a_window_straddling_the_drop_scored_in_flight_is_discarded() -> None:
+    """#272 review (M1): an in-flight window that ends at or after the drop may
+    hold drop clatter, so the post-drop rules reject it."""
+    _store, session, runtime, _backend = _drop_mid_inference(
+        511.5, FirstCrackDetectorOutput(confirmed=True, confidence=0.99)
+    )
+
+    assert session.fc_window_count == 0
+    assert session.first_crack_monotonic_seconds is None
+    assert runtime.snapshot().status == "pending"
+    assert not runtime._recovered_first_crack_holder  # noqa: SLF001 # pyright: ignore[reportPrivateUsage]
+
+
+def test_a_mark_landing_mid_inference_keeps_one_manual_first_crack() -> None:
+    """#272 review (M2): an operator mark accepted while the worker scores a
+    confirming window leaves exactly one first-crack event, the manual one."""
+    backend, entered, release = _gated_backend(
+        (FirstCrackDetectorOutput(confirmed=True, confidence=0.99),)
+    )
+    clock, store, session, pipeline, runtime = _runtime_with_backend(backend)
+    runtime.set_background_scoring(enabled=True)
+    pipeline.add_window(_audio_window(sequence_number=1, started_at_monotonic_seconds=506.0))
+    clock.monotonic_value = 509.0
+    runtime.process_available_windows(session_store=store, session=session)
+    assert entered.wait(5.0)
+    store.record_event(session, "first_crack_detected", provenance="manual_mark")
+    runtime.note_operator_first_crack(session.id)
+    release.set()
+
+    assert _wait_until(lambda: runtime.snapshot().status == "detected")
+    first_cracks = [e for e in session.event_timeline if e.kind == "first_crack_detected"]
+    assert len(first_cracks) == 1
+    assert session.first_crack_source == "manual_mark"
+    assert runtime.snapshot().reason == (
+        "Audio detection confirmed first crack after the operator mark; "
+        "the operator mark stays the first-crack event."
+    )
+    runtime.stop_for_session(session.id, reason="test complete")
+
+
+def test_a_write_refused_by_a_pending_drop_does_not_fault(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#272 review (L5): with scoring on its own thread a write can meet an
+    exact drop still persisting; that skips the window instead of faulting and
+    cutting the recording."""
+    import coffee_roaster_mcp.first_crack_runtime as runtime_module
+
+    backend = MockDetectorBackend((FirstCrackDetectorOutput(confirmed=False, confidence=0.2),))
+    clock, store, session, pipeline, runtime = _runtime_with_backend(backend)
+
+    def refused(**_kwargs: object) -> None:
+        raise SessionLifecycleError("A normal bean-drop operation is unresolved.")
+
+    def pending(_session: RoastSession) -> bool:
+        return True
+
+    monkeypatch.setattr(runtime_module, "apply_first_crack_window_observation", refused)
+    monkeypatch.setattr(store, "has_pending_normal_drop_persistence", pending)
+    pipeline.add_window(_audio_window(sequence_number=1, started_at_monotonic_seconds=506.0))
+    clock.monotonic_value = 509.0
+
+    snapshot = runtime.process_available_windows(session_store=store, session=session)
+
+    assert snapshot.status == "pending"
+    assert snapshot.audio_running is True
+
+
+def test_shutdown_waits_briefly_for_an_in_flight_model_call() -> None:
+    """#272 review (L1): shutdown gives the worker a bounded join."""
+    backend, entered, release = _gated_backend(
+        (FirstCrackDetectorOutput(confirmed=False, confidence=0.2),)
+    )
+    clock, store, session, pipeline, runtime = _runtime_with_backend(backend)
+    runtime.set_background_scoring(enabled=True)
+    pipeline.add_window(_audio_window(sequence_number=1, started_at_monotonic_seconds=506.0))
+    clock.monotonic_value = 509.0
+    runtime.process_available_windows(session_store=store, session=session)
+    assert entered.wait(5.0)
+    worker = runtime._scoring_thread  # pyright: ignore[reportPrivateUsage]
+    assert worker is not None
+
+    releaser = Thread(target=lambda: (__import__("time").sleep(0.1), release.set()))
+    releaser.start()
+    runtime.shutdown()
+    releaser.join(5.0)
+
+    assert not worker.is_alive()
+    assert session.fc_window_count == 0

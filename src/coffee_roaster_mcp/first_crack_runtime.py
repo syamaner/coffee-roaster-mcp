@@ -220,6 +220,9 @@ class FirstCrackSessionRuntime:
         self._scoring_thread: Thread | None = None
         self._scoring_wakeup = Event()
         self._scoring_generation = 0
+        # #272: a window the worker scored while the drop landed, handed to the
+        # post-drop drain (#191) instead of being discarded.
+        self._scored_at_drop: tuple[AudioWindow, FirstCrackWindowObservation] | None = None
         self._observer: FirstCrackObserver | None = None
         self._admitted_observer: tuple[str, int] | None = None
         self._refused_observation: ObservationSnapshot | None = None
@@ -1071,7 +1074,9 @@ class FirstCrackSessionRuntime:
                         session
                     ):
                         return
-                if self._score_one_window(session_store=session_store, session=session):
+                if self._score_one_window(
+                    session_store=session_store, session=session, worker_generation=generation
+                ):
                     continue
                 self._scoring_wakeup.wait(timeout=_SCORING_IDLE_WAIT_SECONDS)
                 self._scoring_wakeup.clear()
@@ -1091,6 +1096,7 @@ class FirstCrackSessionRuntime:
         *,
         session_store: RoastSessionStore,
         session: RoastSession,
+        worker_generation: int | None = None,
     ) -> bool:
         """Drain, score and apply at most one window (#272).
 
@@ -1099,15 +1105,23 @@ class FirstCrackSessionRuntime:
         comes back after the session stopped, the scoring generation moved on,
         or processing was otherwise gated off is discarded unwritten.
 
+        A result that comes back after the drop is handed to the post-drop drain
+        (#191) instead, which applies its own pre-drop rules to it.
+
         Args:
             session_store: Authoritative session store for observations.
             session: Session the window belongs to.
+            worker_generation: The calling worker's generation, if any; a stale
+                worker drains nothing.
 
         Returns:
-            Whether a window was scored and applied and scoring may continue.
+            Whether scoring may continue: a window was applied, or a gated
+            window was skipped.
         """
         with self._inference_lock:
             with self._lock:
+                if worker_generation is not None and worker_generation != self._scoring_generation:
+                    return False
                 if not self._can_process_locked(session):
                     return False
                 pipeline = self._pipeline
@@ -1160,13 +1174,27 @@ class FirstCrackSessionRuntime:
                 failure = exc
             with self._lock:
                 self._record_inference_duration_locked(started_at)
-                if generation != self._scoring_generation or not self._can_process_locked(session):
+                if generation != self._scoring_generation:
+                    return False
+                if not self._can_process_locked(session):
+                    if (
+                        failure is None
+                        and observation is not None
+                        and not marked
+                        and self._can_process_after_drop_locked(session)
+                    ):
+                        # #272 review: the drop landed while this window was
+                        # being scored. The post-drop drain (waiting on the
+                        # inference lock) applies #191's rules to it.
+                        self._scored_at_drop = (window, observation)
                     return False
                 if failure is not None:
                     self._handle_scoring_failure_locked(session_store, session, failure)
                     return False
                 if observation is None:
-                    return False
+                    # A gated window (for example pre-charge) is skipped, and
+                    # draining carries on as before.
+                    return True
                 try:
                     if marked:
                         return self._apply_evidence_locked(session_store, session, observation)
@@ -1279,7 +1307,12 @@ class FirstCrackSessionRuntime:
             exc: The failure from the model call or the session write.
         """
         if isinstance(exc, SessionLifecycleError):
-            if session_store.finalisation_blocks_session(session.id):
+            if session_store.finalisation_blocks_session(
+                session.id
+            ) or session_store.has_pending_normal_drop_persistence(session):
+                # A finalisation or an exact drop owns the session log; the
+                # window is skipped and capture and the recording keep running
+                # (#272 review: the worker can now interleave with a drop).
                 return
             self._mark_faulted_locked(f"First-crack detection failed: {exc}")
         elif isinstance(exc, AudioCaptureError):
@@ -1399,6 +1432,19 @@ class FirstCrackSessionRuntime:
             )
 
             try:
+                stashed = self._scored_at_drop
+                self._scored_at_drop = None
+                if stashed is not None:
+                    stashed_window, stashed_observation = stashed
+                    if (
+                        stashed_window.started_at_monotonic_seconds
+                        + stashed_window.duration_seconds
+                        < drop_cutoff_absolute
+                        and self._apply_after_drop_observation_locked(
+                            session_store, session, stashed_observation, drop_cutoff_absolute
+                        )
+                    ):
+                        return self.snapshot()
                 for window in pipeline.drain_windows():
                     window_end_absolute = (
                         window.started_at_monotonic_seconds + window.duration_seconds
@@ -1420,51 +1466,10 @@ class FirstCrackSessionRuntime:
                             earliest_eligible_monotonic_seconds=earliest_eligible_absolute,
                         )
                     )
-                    session_store.record_first_crack_window_observation(
-                        session,
-                        window_sequence_number=observation.window_sequence_number,
-                        confidence=observation.confidence,
-                        positive_window_count=observation.positive_window_count,
-                        confirmed=observation.confirmed,
-                        fc_status=observation.fc_status,
-                    )
-                    detection_event = observation.event
-                    if detection_event is None:
-                        continue
-                    # Recovered SESSION-ELAPSED first-crack timestamp: the
-                    # detector's backdated crack onset is absolute monotonic
-                    # (same domain as AudioWindow), so rebase it the same way
-                    # every other session milestone is stored.
-                    recovered_session_elapsed = round(
-                        detection_event.detected_at_monotonic_seconds - session.monotonic_start,
-                        6,
-                    )
-                    self._recovered_first_crack_holder.clear()
-                    self._recovered_first_crack_holder.append(recovered_session_elapsed)
-                    recording_relative_seconds = round(
-                        detection_event.detected_at_monotonic_seconds - drop_cutoff_absolute,
-                        6,
-                    )
-                    _LOGGER.warning(
-                        "First crack recovered from a PRE-DROP window classified only "
-                        "AFTER beans_dropped (coffee-roaster-mcp#191): recovered "
-                        "onset %.3fs relative to the drop (negative = before drop), "
-                        "session-elapsed %.3fs. Recorded into the recording sidecar's "
-                        "first_crack milestone ONLY — the session event log correctly "
-                        "stays silent (a post-drop crack has no control value and "
-                        "would break the timeline's causal order).",
-                        recording_relative_seconds,
-                        recovered_session_elapsed,
-                    )
-                    self._status = "detected"
-                    self._reason = (
-                        "First crack was recovered into the recording milestone from a "
-                        "pre-drop window classified after the drop (#191); the session "
-                        "event log intentionally has no first_crack_detected event for "
-                        "this roast."
-                    )
-                    self._inference_stopped = True
-                    break
+                    if self._apply_after_drop_observation_locked(
+                        session_store, session, observation, drop_cutoff_absolute
+                    ):
+                        break
             except (AudioCaptureError, FirstCrackDetectorError, SessionLifecycleError) as exc:
                 self._mark_faulted_locked(f"First-crack detection failed: {exc}")
             except Exception as exc:  # noqa: BLE001 - detector backends vary.
@@ -1473,6 +1478,73 @@ class FirstCrackSessionRuntime:
                 )
 
             return self.snapshot()
+
+    def _apply_after_drop_observation_locked(
+        self,
+        session_store: RoastSessionStore,
+        session: RoastSession,
+        observation: FirstCrackWindowObservation,
+        drop_cutoff_absolute: float,
+    ) -> bool:
+        """Record a pre-drop window scored after the drop (#191, #272).
+
+        Writes the observation row and, on a confirmation, the recovered
+        recording milestone only, never a timeline event.
+
+        Args:
+            session_store: Authoritative session store.
+            session: The dropped session.
+            observation: The pre-drop window's observation.
+            drop_cutoff_absolute: The drop instant on the capture clock.
+
+        Returns:
+            Whether first crack was recovered (scoring then stops).
+        """
+        session_store.record_first_crack_window_observation(
+            session,
+            window_sequence_number=observation.window_sequence_number,
+            confidence=observation.confidence,
+            positive_window_count=observation.positive_window_count,
+            confirmed=observation.confirmed,
+            fc_status=observation.fc_status,
+        )
+        detection_event = observation.event
+        if detection_event is None:
+            return False
+        # Recovered SESSION-ELAPSED first-crack timestamp: the
+        # detector's backdated crack onset is absolute monotonic
+        # (same domain as AudioWindow), so rebase it the same way
+        # every other session milestone is stored.
+        recovered_session_elapsed = round(
+            detection_event.detected_at_monotonic_seconds - session.monotonic_start,
+            6,
+        )
+        self._recovered_first_crack_holder.clear()
+        self._recovered_first_crack_holder.append(recovered_session_elapsed)
+        recording_relative_seconds = round(
+            detection_event.detected_at_monotonic_seconds - drop_cutoff_absolute,
+            6,
+        )
+        _LOGGER.warning(
+            "First crack recovered from a PRE-DROP window classified only "
+            "AFTER beans_dropped (coffee-roaster-mcp#191): recovered "
+            "onset %.3fs relative to the drop (negative = before drop), "
+            "session-elapsed %.3fs. Recorded into the recording sidecar's "
+            "first_crack milestone ONLY — the session event log correctly "
+            "stays silent (a post-drop crack has no control value and "
+            "would break the timeline's causal order).",
+            recording_relative_seconds,
+            recovered_session_elapsed,
+        )
+        self._status = "detected"
+        self._reason = (
+            "First crack was recovered into the recording milestone from a "
+            "pre-drop window classified after the drop (#191); the session "
+            "event log intentionally has no first_crack_detected event for "
+            "this roast."
+        )
+        self._inference_stopped = True
+        return True
 
     def stop_for_session(
         self,
@@ -1671,8 +1743,15 @@ class FirstCrackSessionRuntime:
                         self._recorder_built_for_session = False
             return self.snapshot()
         with self._lock:
+            worker = self._scoring_thread
             self._stop_locked(reason="process shutdown")
-            return self.snapshot()
+        if worker is not None:
+            # #272: give an in-flight model call a bounded chance to finish
+            # before the process exits; the worker discards its result.
+            worker.join(self._stop_timeout_seconds)
+            if worker.is_alive():
+                _LOGGER.warning("First-crack scoring worker still running at shutdown.")
+        return self.snapshot()
 
     def snapshot(self) -> FirstCrackRuntimeSnapshot:
         """Return an MCP-visible runtime snapshot."""
@@ -1887,6 +1966,7 @@ class FirstCrackSessionRuntime:
         # still in flight finds the generation moved on and discards its result.
         self._scoring_generation += 1
         self._scoring_thread = None
+        self._scored_at_drop = None
         self._scoring_wakeup.set()
         pipeline = self._pipeline
         if pipeline is not None:
