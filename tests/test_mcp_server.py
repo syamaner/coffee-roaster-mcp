@@ -13143,6 +13143,11 @@ invocation_count.write_text("0", encoding="utf-8")
 class FakeCaptureRuntime:
     def __init__(self):
         self.active_session_id = None
+        self.background_scoring = False
+
+    def set_background_scoring(self, *, enabled: bool) -> None:
+        # #272: the live server enables worker-thread scoring at startup.
+        self.background_scoring = enabled
 
     def set_capture_evidence_publisher(self, publisher):
         del publisher
