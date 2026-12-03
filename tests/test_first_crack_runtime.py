@@ -6318,3 +6318,88 @@ def test_shutdown_waits_briefly_for_an_in_flight_model_call() -> None:
 
     assert not worker.is_alive()
     assert session.fc_window_count == 0
+
+
+def test_an_ineligible_drop_never_waits_on_an_in_flight_model_call() -> None:
+    """#272 (Codex P1): after an operator mark the post-drop drain has nothing
+    to do, so it returns at once instead of waiting on the worker's model call
+    (which would block the drop tool's event loop)."""
+    import time as _time
+
+    backend, entered, release = _gated_backend(
+        (FirstCrackDetectorOutput(confirmed=False, confidence=0.2),)
+    )
+    clock, store, session, pipeline, runtime = _runtime_with_backend(backend)
+    runtime.set_background_scoring(enabled=True)
+    pipeline.add_window(_audio_window(sequence_number=1, started_at_monotonic_seconds=506.0))
+    clock.monotonic_value = 509.0
+    runtime.process_available_windows(session_store=store, session=session)
+    assert entered.wait(5.0)
+    store.record_event(session, "first_crack_detected", provenance="manual_mark")
+    runtime.note_operator_first_crack(session.id)
+    clock.monotonic_value = 512.0
+    store.record_event(session, "beans_dropped")
+
+    started = _time.monotonic()
+    runtime.process_pending_windows_after_drop(session_store=store, session=session)
+    waited = _time.monotonic() - started
+    release.set()
+
+    assert waited < 0.5
+    runtime.stop_for_session(session.id, reason="test complete")
+
+
+def test_a_drop_landing_between_the_row_and_the_detection_goes_to_recovery(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#272 (Codex P2): the observation row and the detection are separate
+    store writes. A drop completing between them hands the confirming
+    pre-drop window to #191 recovery instead of faulting, without a second
+    observation row."""
+    backend = MockDetectorBackend((FirstCrackDetectorOutput(confirmed=True, confidence=0.99),))
+    clock, store, session, pipeline, runtime = _runtime_with_backend(backend)
+    original = store.record_first_crack_detection_snapshot
+
+    def drop_then_detect(*args: Any, **kwargs: Any) -> Any:
+        clock.monotonic_value = 512.0
+        store.record_event(session, "beans_dropped")
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(store, "record_first_crack_detection_snapshot", drop_then_detect)
+    pipeline.add_window(_audio_window(sequence_number=1, started_at_monotonic_seconds=506.0))
+    clock.monotonic_value = 509.0
+
+    during = runtime.process_available_windows(session_store=store, session=session)
+    assert during.status == "pending"
+    after = runtime.process_pending_windows_after_drop(session_store=store, session=session)
+
+    assert after.status == "detected"
+    assert session.first_crack_monotonic_seconds is None
+    assert session.fc_window_count == 1
+    assert runtime._recovered_first_crack_holder  # noqa: SLF001 # pyright: ignore[reportPrivateUsage]
+
+
+def test_a_retired_worker_never_touches_the_next_sessions_metrics() -> None:
+    """#272 (Codex P2): a model call that outlives its session does not
+    record its duration into the next session's inference metrics."""
+    backend, entered, release = _gated_backend(
+        (FirstCrackDetectorOutput(confirmed=False, confidence=0.2),)
+    )
+    clock, store, session, pipeline, runtime = _runtime_with_backend(backend)
+    runtime.set_background_scoring(enabled=True)
+    pipeline.add_window(_audio_window(sequence_number=1, started_at_monotonic_seconds=506.0))
+    clock.monotonic_value = 509.0
+    runtime.process_available_windows(session_store=store, session=session)
+    assert entered.wait(5.0)
+    worker = runtime._scoring_thread  # pyright: ignore[reportPrivateUsage]
+    assert worker is not None
+    runtime.stop_for_session(session.id, reason="beans dropped")
+    runtime.start_for_session(RoastSessionStore().start_session())
+
+    release.set()
+    worker.join(5.0)
+
+    assert not worker.is_alive()
+    snapshot = runtime.snapshot()
+    assert snapshot.last_inference_duration_ms == 0.0
+    assert snapshot.max_inference_duration_ms == 0.0

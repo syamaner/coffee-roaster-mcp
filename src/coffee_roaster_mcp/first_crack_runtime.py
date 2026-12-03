@@ -222,7 +222,7 @@ class FirstCrackSessionRuntime:
         self._scoring_generation = 0
         # #272: a window the worker scored while the drop landed, handed to the
         # post-drop drain (#191) instead of being discarded.
-        self._scored_at_drop: tuple[AudioWindow, FirstCrackWindowObservation] | None = None
+        self._scored_at_drop: tuple[AudioWindow, FirstCrackWindowObservation, bool] | None = None
         self._observer: FirstCrackObserver | None = None
         self._admitted_observer: tuple[str, int] | None = None
         self._refused_observation: ObservationSnapshot | None = None
@@ -1173,9 +1173,10 @@ class FirstCrackSessionRuntime:
             except Exception as exc:  # noqa: BLE001 - detector backends vary.
                 failure = exc
             with self._lock:
-                self._record_inference_duration_locked(started_at)
                 if generation != self._scoring_generation:
+                    # A retired worker never touches the next session's metrics.
                     return False
+                self._record_inference_duration_locked(started_at)
                 if not self._can_process_locked(session):
                     if (
                         failure is None
@@ -1186,7 +1187,7 @@ class FirstCrackSessionRuntime:
                         # #272 review: the drop landed while this window was
                         # being scored. The post-drop drain (waiting on the
                         # inference lock) applies #191's rules to it.
-                        self._scored_at_drop = (window, observation)
+                        self._scored_at_drop = (window, observation, False)
                     return False
                 if failure is not None:
                     self._handle_scoring_failure_locked(session_store, session, failure)
@@ -1201,6 +1202,16 @@ class FirstCrackSessionRuntime:
                     return self._apply_observation_locked(
                         session_store, session, window, observation
                     )
+                except SessionLifecycleError as exc:
+                    if not marked and self._can_process_after_drop_locked(session):
+                        # #272 (Codex P2): the drop completed while this window's
+                        # result was being written (the observation row and the
+                        # detection are separate store writes). Hand it to the
+                        # post-drop drain (#191) rather than fault.
+                        self._scored_at_drop = (window, observation, True)
+                        return False
+                    self._handle_scoring_failure_locked(session_store, session, exc)
+                    return False
                 except Exception as exc:  # noqa: BLE001 - same handling as the model call.
                     self._handle_scoring_failure_locked(session_store, session, exc)
                     return False
@@ -1387,7 +1398,16 @@ class FirstCrackSessionRuntime:
         if self._config.first_crack.event_authority == "manual":
             self.close_observation(session, reason="beans_dropped")
             return self.snapshot()
-        # #272: lock order is _inference_lock then _lock; this path calls the model.
+        # #272 (Codex P1): decide the no-op cases before waiting on an in-flight
+        # model call, so an ineligible drop (for example after an operator
+        # mark) never blocks the caller's event loop. The stash only matters
+        # when the session is eligible, and eligibility rechecks below.
+        with self._lock:
+            if not self._can_process_after_drop_locked(session) or _uses_detector_paced_wav_replay(
+                self._config.audio
+            ):
+                return self.snapshot()
+        # Lock order is _inference_lock then _lock; this path calls the model.
         with self._inference_lock, self._lock:
             if not self._can_process_after_drop_locked(session):
                 return self.snapshot()
@@ -1435,13 +1455,17 @@ class FirstCrackSessionRuntime:
                 stashed = self._scored_at_drop
                 self._scored_at_drop = None
                 if stashed is not None:
-                    stashed_window, stashed_observation = stashed
+                    stashed_window, stashed_observation, row_recorded = stashed
                     if (
                         stashed_window.started_at_monotonic_seconds
                         + stashed_window.duration_seconds
                         < drop_cutoff_absolute
                         and self._apply_after_drop_observation_locked(
-                            session_store, session, stashed_observation, drop_cutoff_absolute
+                            session_store,
+                            session,
+                            stashed_observation,
+                            drop_cutoff_absolute,
+                            record_row=not row_recorded,
                         )
                     ):
                         return self.snapshot()
@@ -1485,6 +1509,8 @@ class FirstCrackSessionRuntime:
         session: RoastSession,
         observation: FirstCrackWindowObservation,
         drop_cutoff_absolute: float,
+        *,
+        record_row: bool = True,
     ) -> bool:
         """Record a pre-drop window scored after the drop (#191, #272).
 
@@ -1496,18 +1522,21 @@ class FirstCrackSessionRuntime:
             session: The dropped session.
             observation: The pre-drop window's observation.
             drop_cutoff_absolute: The drop instant on the capture clock.
+            record_row: Whether to write the observation row; ``False`` when
+                the worker already wrote it before the drop refused the rest.
 
         Returns:
             Whether first crack was recovered (scoring then stops).
         """
-        session_store.record_first_crack_window_observation(
-            session,
-            window_sequence_number=observation.window_sequence_number,
-            confidence=observation.confidence,
-            positive_window_count=observation.positive_window_count,
-            confirmed=observation.confirmed,
-            fc_status=observation.fc_status,
-        )
+        if record_row:
+            session_store.record_first_crack_window_observation(
+                session,
+                window_sequence_number=observation.window_sequence_number,
+                confidence=observation.confidence,
+                positive_window_count=observation.positive_window_count,
+                confirmed=observation.confirmed,
+                fc_status=observation.fc_status,
+            )
         detection_event = observation.event
         if detection_event is None:
             return False
