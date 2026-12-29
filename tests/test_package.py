@@ -385,7 +385,16 @@ async def _assert_stdio_server_tools(tmp_path: Path) -> None:
         }
         tool_schemas = {tool.name: tool.inputSchema for tool in tools.tools}
         assert tool_schemas["finalise_cold_characterisation_session"] == {
-            "properties": {"session_id": {"title": "Session Id", "type": "string"}},
+            "properties": {
+                "session_id": {
+                    "description": (
+                        "session_id returned by start_roast_session for the latest "
+                        "cold-characterisation session."
+                    ),
+                    "title": "Session Id",
+                    "type": "string",
+                }
+            },
             "required": ["session_id"],
             "title": "finalise_cold_characterisation_sessionArguments",
             "type": "object",
@@ -393,6 +402,11 @@ async def _assert_stdio_server_tools(tmp_path: Path) -> None:
         assert tool_schemas["start_roast_session"] == {
             "properties": {
                 "purpose": {
+                    "description": (
+                        "'roast' for an ordinary roast. 'cold_characterisation' for a heat-off "
+                        "hardware check that ends with finalise_cold_characterisation_session; "
+                        "it does not itself prevent heat being set."
+                    ),
                     "default": "roast",
                     "enum": ["roast", "cold_characterisation"],
                     "title": "Purpose",
