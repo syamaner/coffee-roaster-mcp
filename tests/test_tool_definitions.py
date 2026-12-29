@@ -16,7 +16,7 @@ from coffee_roaster_mcp.mcp_server import create_mcp_server
 EXPECTED_HINTS: dict[str, tuple[bool, bool | None, bool | None, bool]] = {
     "get_server_info": (True, None, None, False),
     "get_runtime_config": (True, None, None, False),
-    "get_roast_state": (False, False, False, False),
+    "get_roast_state": (False, True, False, False),
     "start_roast_session": (False, True, False, True),
     "finalise_cold_characterisation_session": (False, True, False, False),
     "set_heat": (False, True, True, False),
@@ -25,7 +25,7 @@ EXPECTED_HINTS: dict[str, tuple[bool, bool | None, bool | None, bool]] = {
     "mark_first_crack": (False, False, False, False),
     "drop_beans": (False, True, False, False),
     "start_cooling": (False, True, False, False),
-    "stop_cooling": (False, True, True, False),
+    "stop_cooling": (False, True, False, False),
     "export_roast_log": (False, True, False, False),
     "emergency_stop": (False, True, False, False),
     "set_recording_metadata": (False, True, True, False),
