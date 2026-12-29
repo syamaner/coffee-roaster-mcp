@@ -21,7 +21,7 @@ EXPECTED_HINTS: dict[str, tuple[bool, bool | None, bool | None, bool]] = {
     "finalise_cold_characterisation_session": (False, True, False, False),
     "set_heat": (False, True, True, False),
     "set_fan": (False, True, True, False),
-    "mark_beans_added": (False, False, False, False),
+    "mark_beans_added": (False, True, False, False),
     "mark_first_crack": (False, False, False, False),
     "drop_beans": (False, True, False, False),
     "start_cooling": (False, True, False, False),
