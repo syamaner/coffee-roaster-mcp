@@ -1,8 +1,8 @@
 """Client-facing definitions for the RoastPilot MCP tools.
 
 These descriptions, parameter notes, and annotation hints tell an MCP client how
-each tool behaves. They are advice only: every guard stays in the session store,
-the driver boundary, and the strict argument models.
+each tool behaves. They are advice only: validation and safety checks stay in the
+tool handlers, the session store, and the drivers.
 """
 
 from __future__ import annotations
@@ -15,14 +15,14 @@ from pydantic import Field
 from coffee_roaster_mcp.session import SessionPurpose
 
 SERVER_INSTRUCTIONS: Final = (
-    "RoastPilot controls and records one coffee roast at a time. Before any control call, read "
-    "roaster_driver from get_server_info: 'mock' is simulated; treat any other value as a real "
-    "roaster. Usual order: get_runtime_config, start_roast_session, set_heat and set_fan to "
-    "preheat, mark_beans_added, mark_first_crack if it is heard, drop_beans, stop_cooling once "
-    "the beans have cleared the drum and cooled and heat is 0, export_roast_log. Beans added and "
-    "first crack may be recorded automatically. Poll get_roast_state throughout. Results report "
-    "commands, not physical effects. If anything is unsafe, use emergency_stop and the roaster's "
-    "own controls."
+    "RoastPilot controls and records one coffee roast at a time. If anything is unsafe, use "
+    "emergency_stop and the roaster's own controls at once; never delay that for a lookup or to "
+    "start a session. Before routine control, read roaster_driver from get_server_info: 'mock' is "
+    "simulated; treat any other value as a real roaster. Usual order: get_runtime_config, "
+    "start_roast_session, set_heat and set_fan to preheat, mark_beans_added, mark_first_crack if "
+    "it is heard, drop_beans, stop_cooling once the beans have cleared the drum and cooled and "
+    "heat is 0, export_roast_log. Beans added and first crack may be recorded automatically. Poll "
+    "get_roast_state throughout. Results report commands, not physical effects."
 )
 
 
@@ -48,9 +48,9 @@ TOOL_ANNOTATIONS: Final[dict[str, ToolAnnotations]] = {
     # Each success invalidates the previous evidence number or binding.
     "get_timing_evidence": _changes(destructive=True, idempotent=False),
     "get_hottop_reception_evidence": _changes(destructive=True, idempotent=False),
-    # A poll adds telemetry and events. Its bounded buffers drop old samples, but no
-    # recorded event or log row is overwritten, so it is not marked destructive.
-    "get_roast_state": _changes(destructive=False, idempotent=False),
+    # A poll can evict stored samples that export would have used, and discard audio
+    # captured before the beans were added.
+    "get_roast_state": _changes(destructive=True, idempotent=False),
     # Starts command streaming on real hardware; audio mode can download a model.
     "start_roast_session": _changes(destructive=True, idempotent=False, open_world=True),
     "finalise_cold_characterisation_session": _changes(destructive=True, idempotent=False),
@@ -62,7 +62,8 @@ TOOL_ANNOTATIONS: Final[dict[str, ToolAnnotations]] = {
     "drop_beans": _changes(destructive=True, idempotent=False),
     "drop_beans_exact_session": _changes(destructive=True, idempotent=True),
     "start_cooling": _changes(destructive=True, idempotent=False),
-    "stop_cooling": _changes(destructive=True, idempotent=True),
+    # A failed recovery stop can turn cooling back on and be sent again.
+    "stop_cooling": _changes(destructive=True, idempotent=False),
     "export_roast_log": _changes(destructive=True, idempotent=False),
     "emergency_stop": _changes(destructive=True, idempotent=False),
     "set_recording_metadata": _changes(destructive=True, idempotent=True),
@@ -72,11 +73,12 @@ TOOL_DESCRIPTIONS: Final[dict[str, str]] = {
     "get_server_info": """\
 Return the server version, roaster driver, first-crack mode and whether a roast session exists.
 
-Read-only and needs no session. Call it first. roaster_driver 'mock' means controls are \
-simulated; treat 'hottop_kn8828b_2k_plus' as a real roaster. bootstrap_safe is true only for the \
-mock driver without audio detection. For serial port, sampling, model and log settings, use \
-get_runtime_config. For the live roast, use get_roast_state. available_bootstrap_tools is a fixed \
-list that omits some tools; rely on the MCP tool list instead.""",
+Read-only and needs no session. Call it before routine control, but never delay emergency_stop \
+for it. roaster_driver 'mock' means controls are simulated; treat 'hottop_kn8828b_2k_plus' as a \
+real roaster. bootstrap_safe is true only for the mock driver without audio detection. For \
+serial port, sampling, model and log settings, use get_runtime_config. For the live roast, use \
+get_roast_state. available_bootstrap_tools is a fixed list that omits some tools; rely on the \
+MCP tool list instead.""",
     "get_runtime_config": """\
 Return the settings this server was started with: driver, serial port, sampling, first-crack, \
 model and log folder.
@@ -93,117 +95,125 @@ Read-only: it sends no command and does not affect recording. Use intent 'bootst
 roast to see which capability is configured. Use 'current_session' during or after a roast; one \
 reading does not prove that capture is continuing, so check each input's state and failure and \
 that its frame counts rise between calls. Only servers set up for manual first-crack capture \
-support it; others report not_configured. A valid request that cannot be answered returns outcome \
-'refused' or 'unavailable' with a reason; malformed arguments are an error. For temperatures, \
-controls and events, use get_roast_state.""",
+support it; others report not_configured. A valid request that cannot be answered returns \
+outcome 'refused' or 'unavailable' with a reason; malformed arguments are an error. For \
+temperatures, controls and events, use get_roast_state.""",
     "get_timing_evidence": """\
 Read mock temperatures and event times for the active roast, with the identifiers that \
 drop_beans_exact_session needs.
 
-Mock driver only; its data is synthetic and says nothing about real hardware. It sends no control \
-command, but each read advances the simulated temperatures, and each success issues a new \
-evidence number that makes the previous one stale, so use only the latest record. Refusals are \
-returned in outcome with a reason_code. For ordinary monitoring on any driver, use \
+Mock driver only; its data is synthetic and says nothing about real hardware. It sends no \
+control command, but each read advances the simulated temperatures, and each success issues a \
+new evidence number that makes the previous one stale, so use only the latest record. Refusals \
+are returned in outcome with a reason_code. For ordinary monitoring on any driver, use \
 get_roast_state.""",
     "get_hottop_reception_evidence": """\
 Read one simulated Hottop serial-reception snapshot for the active roast.
 
-Exists only in the in-process Hottop simulation. It performs no serial I/O and does not establish \
-sensor age, link health or any physical effect. Each success replaces the server's current \
-receipt record, or clears it if the new temperature pair is not eligible. Refusals are returned \
-in outcome with a reason_code. For ordinary monitoring, use get_roast_state.""",
+Exists only in the in-process Hottop simulation. It performs no serial I/O and does not \
+establish sensor age, link health or any physical effect. Each success replaces the server's \
+current receipt record, or clears it if the new temperature pair is not eligible. Refusals are \
+returned in outcome with a reason_code. For ordinary monitoring, use get_roast_state.""",
     "start_roast_session": """\
 Start a new roast session: connect the configured roaster and begin background temperature \
 sampling.
 
-Call it once before any control or event tool. On a real Hottop it opens the serial port and \
-starts sending commands. It does not set heat or fan, or clear levels left by an earlier session, \
-so check device_state in get_roast_state straight afterwards. In audio mode it prepares the \
-configured audio source and may download the detection model; check first_crack_status, because a \
-roast can start without working detection.
+Call it once to begin a new roast. Never start a session just to issue an emergency stop or to \
+recover from a fault. On a real Hottop it opens the serial port and starts sending commands. It \
+does not set heat or fan, or clear levels left by an earlier session, so check device_state in \
+get_roast_state straight afterwards. In audio mode it prepares the configured audio source and \
+may download the detection model; check first_crack_status, because a roast can start without \
+working detection.
 
 Refused while a session is active. After an emergency stop it is also refused until the stop is \
 verified, any beans are dropped and cooling is stopped. If it returns an error, the roaster may \
-already be connected or a session may exist: check session_presence in get_server_info. Loss of \
-background sampling usually triggers an emergency stop, but do not rely on that to turn heat off. \
-Call set_recording_metadata first if the audio should be labelled.""",
+already be connected or a session may exist: check session_presence in get_server_info and the \
+roaster itself. Some sampling failures trigger an emergency stop, but others do not, so never \
+rely on that to turn heat off. Call set_recording_metadata first if the audio should be \
+labelled.""",
     "finalise_cold_characterisation_session": """\
 End a cold-characterisation session: stop sampling and recording, then disconnect the roaster.
 
 Use it only for the latest session started with purpose 'cold_characterisation'; an ordinary \
-roast ends with stop_cooling. It sends no control command, so heat, both fans, the drum, cooling \
-and the drop solenoid must already be off. If the session does not qualify, status is 'rejected' \
-with a rejection_reason. A 'partial' or 'disconnect_indeterminate' status means the shutdown is \
-unfinished: call it again to resume, which may disconnect again. Once finished, it returns the \
-stored result.""",
+roast ends with stop_cooling. It sends no control command, so heat, both fans, the drum, \
+cooling and the drop solenoid must already be off. If the session does not qualify, status is \
+'rejected' with a rejection_reason. A 'partial' or 'disconnect_indeterminate' status means the \
+shutdown is unfinished: call it again to resume, which may disconnect again. \
+'completed_not_clean' and 'aborted' are final but need investigating, because the roaster may \
+not have been left with everything off. Repeating a finished call returns the stored result.""",
     "get_roast_state": """\
-Return the roast's phase, latest temperatures, commanded controls, events and first-crack status.
+Return the roast's phase, latest temperatures, commanded controls, events and first-crack \
+status.
 
-Poll this throughout a roast. Temperatures are Celsius and are the last values received: on a \
-Hottop they can be missing or stale, and a successful call does not prove the sensors or link are \
-working. Heat, fan and cooling are the levels commanded, not measurements. It sends no control \
-command, but it is not a pure read: on the active session each call stores telemetry, applies \
-first-crack detections, and can record beans added when automatic detection is enabled. Fails if \
-no session has been started. For settings, use get_runtime_config; for files, use \
+Poll this throughout a roast. The _c temperatures are Celsius and are the last values accepted: \
+on a Hottop they can be missing or stale, or wrong if the configured temperature unit does not \
+match the roaster. For heat, fan and cooling, trust device_state, which holds the driver's \
+latest commanded levels; the top-level values describe the session and can differ, especially \
+after a failed emergency stop. Neither proves what the roaster is physically doing. It sends no \
+control command, but it is not a pure read: during an active roast it can store telemetry, push \
+out the oldest stored samples, and record beans added or first crack from automatic detection. \
+Fails if no session has been started. For settings, use get_runtime_config; for files, use \
 export_roast_log.""",
     "set_heat": """\
 Set the commanded heater level. It stays there until something changes it.
 
 Needs an active session. Accepted in every active phase, including before beans are added and \
-during cooling, with no temperature limit, so check get_roast_state first and confirm the \
-returned level. Any level above 0 also starts the drum. drop_beans sets heat to 0, but a later \
-set_heat can raise it again, and stop_cooling does not turn it off. Refused while another command \
-is running or a drop is unresolved. If heat cannot be turned off, use emergency_stop and the \
-roaster's own controls. For airflow, use set_fan.""",
+during cooling, with no temperature limit, so check device_state in get_roast_state first and \
+confirm the returned level. Any level above 0 also starts the drum. drop_beans sets heat to 0, \
+but a later set_heat can raise it again, and stop_cooling does not turn it off. Refused while \
+another command is running or a drop is unresolved. If heat cannot be turned off, use \
+emergency_stop and the roaster's own controls. For airflow, use set_fan.""",
     "set_fan": """\
 Set the commanded main-fan level. It stays there until something changes it.
 
-Needs an active session. Accepted in every active phase, with no temperature limit; 0 is accepted \
-even while cooling and removes the commanded airflow. drop_beans and start_cooling set it to 100, \
-so it is rarely needed after a drop. It does not change heat; use set_heat for that. Refused \
-while another command is running or a drop is unresolved. On a Hottop this is the main fan, not \
-the separate roast fan.""",
+Needs an active session. Accepted in every active phase, with no temperature limit; 0 is \
+accepted even while cooling and removes the commanded airflow. A new drop or cooling command \
+sets it to 100, but repeating either in a normal roast does not restore a fan you have turned \
+down; use set_fan for that. It does not change heat; use set_heat for that. Refused while \
+another command is running or a drop is unresolved. On a Hottop this is the main fan, not the \
+separate roast fan.""",
     "contain_heat_fixed_zero": """\
 Turn commanded heat to 0 for one exact active session, and return evidence of the command.
 
-Use it to remove heat while the roast continues, when the caller must be sure which session it is \
-acting on. On success it changes only heat and does not lock it: set_heat can raise it again. For \
-an ordinary change use set_heat; to end an unsafe roast use emergency_stop. Refusals are returned \
-in outcome with a reason_code.
+Use it to remove heat while the roast continues, when the caller must be sure which session it \
+is acting on. On success it changes only heat and does not lock it: set_heat can raise it \
+again. For an ordinary change use set_heat; to end an unsafe roast use emergency_stop. Refusals \
+are returned in outcome with a reason_code.
 
 The result is not evidence of physical heat removal, transport settlement, or durable audit. If \
-the session changed while it ran, the server may also send a full emergency stop. If the outcome \
-is unknown, never retry automatically and do not assume heat is off or that other commands are \
-blocked: check the roaster and use emergency_stop.""",
+the session changed while it ran, the server may also send a full emergency stop. Never retry \
+automatically, whatever the outcome. If it is unknown, do not assume heat is off or that other \
+commands are blocked: check the roaster and use emergency_stop.""",
     "mark_beans_added": """\
 Record that the beans went into the drum, which starts the roast timeline.
 
-Call it once, when the beans are charged. It sends no roaster command. It moves the phase from \
-pre_roast to roasting, is needed before mark_first_crack or drop_beans, and cannot be undone. \
-Automatic detection may already have recorded it; check get_roast_state. Repeating it returns \
+Call it once, when the beans are charged. It sends no roaster command. It starts the roasting \
+phase and cannot be undone. Beans added must be recorded, by this tool or by automatic \
+detection, before mark_first_crack or drop_beans; check get_roast_state. Repeating it returns \
 the event already recorded.""",
     "mark_first_crack": """\
 Record that first crack was heard, which starts the development phase.
 
 Call it once, when a person hears first crack. It sends no roaster command and does not stop \
-audio recording. Only accepted in the roasting phase, after mark_beans_added, and cannot be \
-undone. Audio detection may already have recorded it; check get_roast_state. A mark that is \
-already recorded is returned unchanged, but if a call times out or says the mark is pending or \
-incomplete, do not send it again. Refused if allow_manual_override is false in \
-get_runtime_config. drop_beans does not require it.""",
+audio recording. A new mark is only accepted in the roasting phase, once beans added is \
+recorded, and cannot be undone. Audio detection may already have recorded it; check \
+get_roast_state. A mark that is already recorded is returned unchanged, but if a call times out \
+or says the mark is pending or incomplete, do not send it again. Refused if \
+allow_manual_override is false in get_runtime_config. drop_beans does not require it.""",
     "drop_beans": """\
 Drop the beans now and begin cooling. This is the normal end of roasting on any driver.
 
-Commands heat 0, main fan 100 and cooling on, opens the drop chute, keeps the drum turning, and \
-records the drop. It cannot be undone. Requires beans added to have been recorded; first crack is \
-not required. The session stays active: call stop_cooling once the beans have cleared the drum \
-and cooled.
+Commands heat 0, main fan 100 and cooling on, opens the drop chute, runs the drum, and records \
+the drop. It cannot be undone. Requires beans added to have been recorded; first crack is not \
+required. A normal drop leaves the session active: call stop_cooling once the beans have \
+cleared the drum and cooled.
 
-Once the drop is recorded, repeating the call returns that event without sending another. If it \
-returns an error or times out, the chute may already be open: do not retry automatically; check \
-the roaster and get_roast_state. Omit expected_session_id for a normal drop; supply it only to \
-clear beans after an emergency stop. For a mock rehearsal tied to timing evidence, use \
-drop_beans_exact_session.""",
+Once a normal drop is recorded, repeating the call returns that event without sending another. \
+If it returns an error or times out, the chute may already be open: do not retry automatically; \
+check the roaster and get_roast_state. Omit expected_session_id for a normal drop; supply it \
+only to clear beans after an emergency stop. That recovery drop restarts the stopped drum, so \
+keep hands clear; the session stays a fault, and a second recovery drop is refused. For a mock \
+rehearsal tied to timing evidence, use drop_beans_exact_session.""",
     "drop_beans_exact_session": """\
 Drop the beans on the mock driver, only if the supplied timing evidence is still current.
 
@@ -216,46 +226,51 @@ fallback.""",
 Turn cooling back on after an emergency stop. This is a recovery tool.
 
 Not needed in a normal roast, because drop_beans already starts cooling; there it returns the \
-recorded cooling event, or starts cooling if the drop was recorded without one. Refused before \
-the drop. After an emergency stop, pass expected_session_id: cooling turns on and the main fan \
-goes to 100, and each call sends the command again. That needs a verified emergency stop with \
-heat at 0. It does not drop the beans; use drop_beans for that. End cooling with stop_cooling.""",
+recorded cooling event, or starts cooling if the drop was recorded without one. During an \
+active roast it is refused before the drop. After an emergency stop, pass expected_session_id: \
+cooling turns on and the main fan goes to 100, even if the beans were never dropped, and each \
+call sends the command again. That needs a verified emergency stop with heat at 0. It does not \
+drop the beans; use drop_beans for that. End cooling with stop_cooling.""",
     "stop_cooling": """\
 Stop cooling and end the roast session.
 
-First check on the roaster that the beans have cleared the drum and cooled, and that heat is 0 in \
-get_roast_state. It turns off the cooling motor, main fan and drum, closes the drop chute, and \
-stops sampling and recording. It does NOT turn heat off or refuse when heat is on: if heat is \
-above 0, call set_heat with 0 and confirm it first, because set_heat and emergency_stop are \
-refused once a normal session ends, while a Hottop keeps receiving the last commanded levels.
+First check on the roaster that the beans have cleared the drum and cooled, and that \
+heat_level_percent is 0 in device_state from get_roast_state. It turns off the cooling motor, \
+main fan and drum, closes the drop chute, and stops sampling and recording. In a normal roast \
+it does NOT turn heat off or refuse when heat is on: if heat is above 0, call set_heat with 0 \
+and confirm it first. Once a normal session ends, set_heat and emergency_stop are refused, \
+while the server keeps sending a Hottop the last commanded levels.
 
-An active roast must have been dropped first. After an emergency stop it stops cooling but the \
-session stays a fault, and a new session may still be refused if the drop is uncertain. A repeat \
-is refused. Afterwards, call export_roast_log.""",
+An active roast must have been dropped first. After an emergency stop it needs a verified stop \
+with heat at 0 and, if beans were added, a recorded drop; the session stays a fault, and a new \
+session may still be refused. If it is blocked, use the roaster's own controls. A repeat after \
+success is refused. After an error, cooling may be running or may have restarted, so check the \
+roaster before trying again. Afterwards, call export_roast_log.""",
     "export_roast_log": """\
 Write a roast session's log files and return their paths.
 
 Normally called after stop_cooling. It sends no roaster command. An ordinary server refreshes \
-roast.csv and summary.json, creates roast.jsonl if it is missing, and can also be used mid-roast \
-as a snapshot. A server set up for manual first-crack capture does not export an active roast, \
-and may be unable to export a faulted or incomplete one. Use the files only if ready is true; \
-otherwise read note. For live data, use get_roast_state.""",
+roast.csv and summary.json, creates roast.jsonl if it is missing, and can also be used \
+mid-roast as a snapshot. A server set up for manual first-crack capture does not export an \
+active roast, and may be unable to export a faulted or incomplete one. Use the files only if \
+ready is true; otherwise read note. For live data, use get_roast_state.""",
     "emergency_stop": """\
 Command heat off and end the roast as a fault. Use it immediately if anything is unsafe.
 
 Commands heat 0, main fan 100, cooling on, drum off and the drop chute closed. It cannot be \
-undone. A successful result means the levels were commanded, not that the roaster has physically \
-stopped, so check the roaster and use its own controls if in doubt; an operator should never wait \
-for this reply before acting. An error can mean the stop was sent but not verified or saved. To \
-remove heat but keep roasting, use set_heat with 0.
+undone. A successful result means the levels were commanded, not that the roaster has \
+physically stopped, so check the roaster and use its own controls if in doubt; an operator \
+should never wait for this reply before acting. An error can mean the stop was sent but not \
+verified or saved. To remove heat but keep roasting, use set_heat with 0.
 
 Omit expected_session_id to stop the active roast. If there is no active roast and the latest \
 session did not end as a fault, it is refused: use the roaster's own controls.
 
-It does not drop the beans, and if used during a drop it can leave beans in the drum. To recover, \
-check the drum. If beans were added and no drop was recorded, call drop_beans with \
-expected_session_id; if a drop was already recorded or is uncertain, that is refused and an \
-operator must clear the beans. Call stop_cooling only when the beans are out and cool.""",
+It does not drop the beans, and if used during a drop it can leave beans in the drum. To \
+recover, check the drum. Call drop_beans with expected_session_id only if beans added was \
+recorded and the operator is sure no drop has been attempted. If a drop was attempted or is \
+uncertain, an operator must clear the beans; do not rely on the server to refuse a second drop. \
+Call stop_cooling only when the beans are out and cool.""",
 }
 
 HeatLevelPercent = Annotated[
@@ -307,7 +322,7 @@ StateSessionId = Annotated[
     str | None,
     Field(
         description=(
-            "Session to report. Omit for the latest session. An older ID returns that "
+            "Session to report. Omit for the latest session. A recent older ID returns that "
             "session's history, but device_state is always the driver's latest state."
         )
     ),
@@ -346,7 +361,12 @@ RecoveryStopCoolingSessionId = Annotated[
 ]
 EmergencyReason = Annotated[
     str,
-    Field(description="Why the roast is being stopped, in plain words. Saved in the roast log."),
+    Field(
+        description=(
+            "Why the roast is being stopped, in plain words. Saved with the fault event when that "
+            "is recorded."
+        )
+    ),
 ]
 EmergencySessionId = Annotated[
     str | None,
