@@ -25,6 +25,7 @@ from mcp.types import TextContent
 
 import coffee_roaster_mcp.mcp_server as mcp_server
 import coffee_roaster_mcp.session as session_module
+from coffee_roaster_mcp import tool_definitions
 from coffee_roaster_mcp.drivers import (
     HottopRoasterDriver,
     MockRoasterDriver,
@@ -545,12 +546,14 @@ def test_timing_evidence_schema_is_closed_at_the_sdk_boundary() -> None:
         "description": "Strict raw SDK-boundary arguments for synthetic timing evidence.",
         "properties": {
             "expected_session_id": {
+                "description": tool_definitions.EXACT_SESSION_ID_DESCRIPTION,
                 "maxLength": 128,
                 "minLength": 1,
                 "title": "Expected Session Id",
                 "type": "string",
             },
             "evidence_protocol": {
+                "description": tool_definitions.TIMING_PROTOCOL_DESCRIPTION,
                 "const": "timing_evidence/v1",
                 "title": "Evidence Protocol",
                 "type": "string",
@@ -1802,12 +1805,14 @@ def test_timing_evidence_real_stdio_schema_and_malformed_requests(
                 "description": "Strict raw SDK-boundary arguments for synthetic timing evidence.",
                 "properties": {
                     "expected_session_id": {
+                        "description": tool_definitions.EXACT_SESSION_ID_DESCRIPTION,
                         "maxLength": 128,
                         "minLength": 1,
                         "title": "Expected Session Id",
                         "type": "string",
                     },
                     "evidence_protocol": {
+                        "description": tool_definitions.TIMING_PROTOCOL_DESCRIPTION,
                         "const": "timing_evidence/v1",
                         "title": "Evidence Protocol",
                         "type": "string",

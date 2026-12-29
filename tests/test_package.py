@@ -15,7 +15,7 @@ import pytest
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
-from coffee_roaster_mcp import __version__, cli
+from coffee_roaster_mcp import __version__, cli, tool_definitions
 from coffee_roaster_mcp.cli import build_parser, main
 from coffee_roaster_mcp.config import ConfigError
 from coffee_roaster_mcp.drivers import EmergencyStopResult, RoasterState
@@ -395,12 +395,14 @@ async def _assert_stdio_server_tools(tmp_path: Path) -> None:
             "description": "Strict raw SDK-boundary arguments for the fixed-zero containment tool.",
             "properties": {
                 "expected_session_id": {
+                    "description": tool_definitions.EXACT_SESSION_ID_DESCRIPTION,
                     "maxLength": 128,
                     "minLength": 1,
                     "title": "Expected Session Id",
                     "type": "string",
                 },
                 "containment_protocol": {
+                    "description": tool_definitions.CONTAINMENT_PROTOCOL_DESCRIPTION,
                     "const": "fixed_zero/v1",
                     "title": "Containment Protocol",
                     "type": "string",
@@ -415,23 +417,27 @@ async def _assert_stdio_server_tools(tmp_path: Path) -> None:
             "description": "Strict raw SDK-boundary arguments for exact mock-session Drop.",
             "properties": {
                 "session_id": {
+                    "description": tool_definitions.EXACT_DROP_SESSION_DESCRIPTION,
                     "maxLength": 128,
                     "minLength": 1,
                     "title": "Session Id",
                     "type": "string",
                 },
                 "clock_epoch_id": {
+                    "description": tool_definitions.EXACT_DROP_CLOCK_DESCRIPTION,
                     "pattern": "^[0-9a-f]{32}$",
                     "title": "Clock Epoch Id",
                     "type": "string",
                 },
                 "ownership_sequence": {
+                    "description": tool_definitions.EXACT_DROP_OWNERSHIP_DESCRIPTION,
                     "maximum": 9007199254740991,
                     "minimum": 1,
                     "title": "Ownership Sequence",
                     "type": "integer",
                 },
                 "timing_evidence_sequence": {
+                    "description": tool_definitions.EXACT_DROP_EVIDENCE_DESCRIPTION,
                     "maximum": 9007199254740991,
                     "minimum": 1,
                     "title": "Timing Evidence Sequence",
@@ -448,7 +454,16 @@ async def _assert_stdio_server_tools(tmp_path: Path) -> None:
             "type": "object",
         }
         assert tool_schemas["finalise_cold_characterisation_session"] == {
-            "properties": {"session_id": {"title": "Session Id", "type": "string"}},
+            "properties": {
+                "session_id": {
+                    "description": (
+                        "session_id returned by start_roast_session for the latest "
+                        "cold-characterisation session."
+                    ),
+                    "title": "Session Id",
+                    "type": "string",
+                }
+            },
             "required": ["session_id"],
             "title": "finalise_cold_characterisation_sessionArguments",
             "type": "object",
@@ -456,12 +471,18 @@ async def _assert_stdio_server_tools(tmp_path: Path) -> None:
         assert tool_schemas["start_roast_session"] == {
             "properties": {
                 "purpose": {
+                    "description": (
+                        "'roast' for an ordinary roast. 'cold_characterisation' for a heat-off "
+                        "hardware check that ends with finalise_cold_characterisation_session; "
+                        "it does not itself prevent heat being set."
+                    ),
                     "default": "roast",
                     "enum": ["roast", "cold_characterisation"],
                     "title": "Purpose",
                     "type": "string",
                 },
                 "first_crack_observer_ack": {
+                    "description": tool_definitions.FIRST_CRACK_OBSERVER_ACK_DESCRIPTION,
                     "anyOf": [{"type": "string"}, {"type": "null"}],
                     "default": None,
                     "title": "First Crack Observer Ack",

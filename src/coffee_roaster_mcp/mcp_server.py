@@ -35,7 +35,7 @@ from pydantic import (
     model_validator,
 )
 
-from coffee_roaster_mcp import __version__
+from coffee_roaster_mcp import __version__, tool_definitions
 from coffee_roaster_mcp.ambient_runtime import (
     AmbientRuntimeSnapshot,
     AmbientSessionRuntime,
@@ -434,8 +434,12 @@ class _FixedZeroContainmentArguments(ArgModelBase):
 
     model_config = ConfigDict(extra="forbid", strict=True)
 
-    expected_session_id: FixedZeroSessionId
-    containment_protocol: Literal["fixed_zero/v1"]
+    expected_session_id: FixedZeroSessionId = Field(
+        description=tool_definitions.EXACT_SESSION_ID_DESCRIPTION
+    )
+    containment_protocol: Literal["fixed_zero/v1"] = Field(
+        description=tool_definitions.CONTAINMENT_PROTOCOL_DESCRIPTION
+    )
 
 
 class _LegacyHumanMarkArguments(ArgModelBase):
@@ -449,8 +453,10 @@ class _HottopSimulationStartArguments(ArgModelBase):
 
     model_config = ConfigDict(extra="forbid", strict=True)
 
-    purpose: Literal["roast"]
-    first_crack_observer_ack: Literal["manual/v1"]
+    purpose: Literal["roast"] = Field(description=tool_definitions.SIMULATION_PURPOSE_DESCRIPTION)
+    first_crack_observer_ack: Literal["manual/v1"] = Field(
+        description=tool_definitions.SIMULATION_ACK_DESCRIPTION
+    )
 
 
 class FixedZeroCommandedStateResult(BaseModel):
@@ -647,10 +653,16 @@ class _ExactNormalDropArguments(ArgModelBase):
 
     model_config = ConfigDict(extra="forbid", strict=True)
 
-    session_id: FixedZeroSessionId
-    clock_epoch_id: TimingEpochId
-    ownership_sequence: TimingPositiveInt
-    timing_evidence_sequence: TimingPositiveInt
+    session_id: FixedZeroSessionId = Field(
+        description=tool_definitions.EXACT_DROP_SESSION_DESCRIPTION
+    )
+    clock_epoch_id: TimingEpochId = Field(description=tool_definitions.EXACT_DROP_CLOCK_DESCRIPTION)
+    ownership_sequence: TimingPositiveInt = Field(
+        description=tool_definitions.EXACT_DROP_OWNERSHIP_DESCRIPTION
+    )
+    timing_evidence_sequence: TimingPositiveInt = Field(
+        description=tool_definitions.EXACT_DROP_EVIDENCE_DESCRIPTION
+    )
 
 
 _EVENT_EVIDENCE_SCHEMA_CONDITIONALS: dict[str, Any] = {
@@ -710,8 +722,12 @@ class _TimingEvidenceArguments(ArgModelBase):
 
     model_config = ConfigDict(extra="forbid", strict=True)
 
-    expected_session_id: FixedZeroSessionId
-    evidence_protocol: Literal["timing_evidence/v1"]
+    expected_session_id: FixedZeroSessionId = Field(
+        description=tool_definitions.EXACT_SESSION_ID_DESCRIPTION
+    )
+    evidence_protocol: Literal["timing_evidence/v1"] = Field(
+        description=tool_definitions.TIMING_PROTOCOL_DESCRIPTION
+    )
 
 
 class _HottopReceptionEvidenceArguments(ArgModelBase):
@@ -726,8 +742,16 @@ class _HottopReceptionEvidenceArguments(ArgModelBase):
 _HOTTOP_RECEPTION_EVIDENCE_INPUT_SCHEMA: dict[str, object] = {
     "type": "object",
     "properties": {
-        "expected_session_id": {"type": "string", "minLength": 1, "maxLength": 128},
-        "evidence_protocol": {"const": "hottop_reception_evidence/v1"},
+        "expected_session_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128,
+            "description": tool_definitions.EXACT_SESSION_ID_DESCRIPTION,
+        },
+        "evidence_protocol": {
+            "const": "hottop_reception_evidence/v1",
+            "description": tool_definitions.RECEPTION_PROTOCOL_DESCRIPTION,
+        },
     },
     "required": ["expected_session_id", "evidence_protocol"],
     "additionalProperties": False,
@@ -1682,8 +1706,14 @@ def _install_capture_evidence_argument_adapter(mcp: FastMCP) -> None:
                 "additionalProperties": False,
                 "required": ["capture_protocol", "intent"],
                 "properties": {
-                    "capture_protocol": {"const": "capture_evidence/v1"},
-                    "intent": {"const": "bootstrap"},
+                    "capture_protocol": {
+                        "const": "capture_evidence/v1",
+                        "description": tool_definitions.CAPTURE_PROTOCOL_DESCRIPTION,
+                    },
+                    "intent": {
+                        "const": "bootstrap",
+                        "description": tool_definitions.CAPTURE_BOOTSTRAP_DESCRIPTION,
+                    },
                 },
             },
             {
@@ -1691,9 +1721,20 @@ def _install_capture_evidence_argument_adapter(mcp: FastMCP) -> None:
                 "additionalProperties": False,
                 "required": ["capture_protocol", "intent", "expected_session_id"],
                 "properties": {
-                    "capture_protocol": {"const": "capture_evidence/v1"},
-                    "intent": {"const": "current_session"},
-                    "expected_session_id": {"type": "string", "minLength": 1, "maxLength": 128},
+                    "capture_protocol": {
+                        "const": "capture_evidence/v1",
+                        "description": tool_definitions.CAPTURE_PROTOCOL_DESCRIPTION,
+                    },
+                    "intent": {
+                        "const": "current_session",
+                        "description": tool_definitions.CAPTURE_SESSION_DESCRIPTION,
+                    },
+                    "expected_session_id": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 128,
+                        "description": tool_definitions.CAPTURE_SESSION_ID_DESCRIPTION,
+                    },
                 },
             },
         ],
@@ -3314,15 +3355,14 @@ def _create_mcp_server(
 
     mcp = FastMCP(
         name="RoastPilot",
-        instructions=(
-            "RoastPilot MCP server with a mock-safe session runtime. "
-            "This tool surface supports one in-process roast session and "
-            "driver-backed roast controls before log writers land."
-        ),
+        instructions=tool_definitions.SERVER_INSTRUCTIONS,
         lifespan=server_lifespan,
     )
 
-    @mcp.tool()
+    @mcp.tool(
+        description=tool_definitions.TOOL_DESCRIPTIONS["get_server_info"],
+        annotations=tool_definitions.TOOL_ANNOTATIONS["get_server_info"],
+    )
     def get_server_info(  # pyright: ignore[reportUntypedFunctionDecorator, reportUnusedFunction]
         ctx: Context[ServerSession, ServerContext],
     ) -> ServerInfo:
@@ -3360,7 +3400,10 @@ def _create_mcp_server(
             started_at_utc=server_context.started_at_utc.isoformat(),
         )
 
-    @mcp.tool()
+    @mcp.tool(
+        description=tool_definitions.TOOL_DESCRIPTIONS["get_capture_evidence"],
+        annotations=tool_definitions.TOOL_ANNOTATIONS["get_capture_evidence"],
+    )
     def get_capture_evidence(  # pyright: ignore[reportUntypedFunctionDecorator, reportUnusedFunction]
         ctx: Context[ServerSession, ServerContext],
         capture_protocol: Literal["capture_evidence/v1"],
@@ -3386,7 +3429,10 @@ def _create_mcp_server(
             raise ValueError("expected_session_id is required for current_session.")
         return _read_capture_evidence(server_context, expected_session_id)
 
-    @mcp.tool()
+    @mcp.tool(
+        description=tool_definitions.TOOL_DESCRIPTIONS["get_runtime_config"],
+        annotations=tool_definitions.TOOL_ANNOTATIONS["get_runtime_config"],
+    )
     def get_runtime_config(  # pyright: ignore[reportUntypedFunctionDecorator, reportUnusedFunction]
         ctx: Context[ServerSession, ServerContext],
     ) -> RuntimeConfigSnapshot:
@@ -3414,11 +3460,14 @@ def _create_mcp_server(
             auto_t0_drop_threshold_c=config.session.auto_t0_drop_threshold_c,
         )
 
-    @mcp.tool()
+    @mcp.tool(
+        description=tool_definitions.TOOL_DESCRIPTIONS["start_roast_session"],
+        annotations=tool_definitions.TOOL_ANNOTATIONS["start_roast_session"],
+    )
     def start_roast_session(  # pyright: ignore[reportUntypedFunctionDecorator, reportUnusedFunction]
         ctx: Context[ServerSession, ServerContext],
-        purpose: SessionPurpose = "roast",
-        first_crack_observer_ack: str | None = None,
+        purpose: tool_definitions.StartPurpose = "roast",
+        first_crack_observer_ack: tool_definitions.FirstCrackObserverAck = None,
     ) -> StartRoastSessionResult:
         """Start one new authoritative roast session and prepare the driver."""
         server_context = ctx.request_context.lifespan_context
@@ -3629,9 +3678,12 @@ def _create_mcp_server(
             )
         )
 
-    @mcp.tool()
+    @mcp.tool(
+        description=tool_definitions.TOOL_DESCRIPTIONS["finalise_cold_characterisation_session"],
+        annotations=tool_definitions.TOOL_ANNOTATIONS["finalise_cold_characterisation_session"],
+    )
     async def finalise_cold_characterisation_session(  # pyright: ignore[reportUntypedFunctionDecorator, reportUnusedFunction]
-        ctx: Context[ServerSession, ServerContext], session_id: str
+        ctx: Context[ServerSession, ServerContext], session_id: tool_definitions.ColdSessionId
     ) -> SessionFinalisationResult:
         """Finalise one eligible cold-characterisation session without actuation."""
         return await asyncio.to_thread(
@@ -3640,10 +3692,13 @@ def _create_mcp_server(
             session_id,
         )
 
-    @mcp.tool()
+    @mcp.tool(
+        description=tool_definitions.TOOL_DESCRIPTIONS["get_roast_state"],
+        annotations=tool_definitions.TOOL_ANNOTATIONS["get_roast_state"],
+    )
     async def get_roast_state(  # pyright: ignore[reportUntypedFunctionDecorator, reportUnusedFunction]
         ctx: Context[ServerSession, ServerContext],
-        session_id: str | None = None,
+        session_id: tool_definitions.StateSessionId = None,
     ) -> RoastSessionState:
         """Return the current authoritative roast session state."""
         server_context = ctx.request_context.lifespan_context
@@ -3733,10 +3788,13 @@ def _create_mcp_server(
             cold_temperature_projection=cold_temperature_projection,
         )
 
-    @mcp.tool()
+    @mcp.tool(
+        description=tool_definitions.TOOL_DESCRIPTIONS["set_heat"],
+        annotations=tool_definitions.TOOL_ANNOTATIONS["set_heat"],
+    )
     async def set_heat(  # pyright: ignore[reportUntypedFunctionDecorator, reportUnusedFunction]
         ctx: Context[ServerSession, ServerContext],
-        heat_level_percent: int,
+        heat_level_percent: tool_definitions.HeatLevelPercent,
     ) -> ControlCommandResult:
         """Set heat through the configured driver boundary."""
         server_context = ctx.request_context.lifespan_context
@@ -3771,7 +3829,10 @@ def _create_mcp_server(
             )
         return _serialize_control_result(snapshot)
 
-    @mcp.tool()
+    @mcp.tool(
+        description=tool_definitions.TOOL_DESCRIPTIONS["contain_heat_fixed_zero"],
+        annotations=tool_definitions.TOOL_ANNOTATIONS["contain_heat_fixed_zero"],
+    )
     def contain_heat_fixed_zero(  # pyright: ignore[reportUntypedFunctionDecorator, reportUnusedFunction]
         ctx: Context[ServerSession, ServerContext],
         expected_session_id: str,
@@ -3790,7 +3851,10 @@ def _create_mcp_server(
             expected_session_id=expected_session_id,
         )
 
-    @mcp.tool()
+    @mcp.tool(
+        description=tool_definitions.TOOL_DESCRIPTIONS["get_timing_evidence"],
+        annotations=tool_definitions.TOOL_ANNOTATIONS["get_timing_evidence"],
+    )
     def get_timing_evidence(  # pyright: ignore[reportUntypedFunctionDecorator, reportUnusedFunction]
         ctx: Context[ServerSession, ServerContext],
         expected_session_id: str,
@@ -3809,7 +3873,10 @@ def _create_mcp_server(
 
     if simulation_composition is not None:
 
-        @mcp.tool()
+        @mcp.tool(
+            description=tool_definitions.TOOL_DESCRIPTIONS["get_hottop_reception_evidence"],
+            annotations=tool_definitions.TOOL_ANNOTATIONS["get_hottop_reception_evidence"],
+        )
         def get_hottop_reception_evidence(  # pyright: ignore[reportUntypedFunctionDecorator, reportUnusedFunction]
             ctx: Context[ServerSession, ServerContext],
             expected_session_id: str,
@@ -3827,7 +3894,10 @@ def _create_mcp_server(
                 trusted_composition=simulation_composition,
             )
 
-    @mcp.tool()
+    @mcp.tool(
+        description=tool_definitions.TOOL_DESCRIPTIONS["drop_beans_exact_session"],
+        annotations=tool_definitions.TOOL_ANNOTATIONS["drop_beans_exact_session"],
+    )
     async def drop_beans_exact_session(  # pyright: ignore[reportUntypedFunctionDecorator, reportUnusedFunction]
         ctx: Context[ServerSession, ServerContext],
         session_id: str,
@@ -3846,10 +3916,13 @@ def _create_mcp_server(
         )
         return _exact_normal_drop_public_result(result)
 
-    @mcp.tool()
+    @mcp.tool(
+        description=tool_definitions.TOOL_DESCRIPTIONS["set_fan"],
+        annotations=tool_definitions.TOOL_ANNOTATIONS["set_fan"],
+    )
     async def set_fan(  # pyright: ignore[reportUntypedFunctionDecorator, reportUnusedFunction]
         ctx: Context[ServerSession, ServerContext],
-        fan_level_percent: int,
+        fan_level_percent: tool_definitions.FanLevelPercent,
     ) -> ControlCommandResult:
         """Set fan through the configured driver boundary."""
         server_context = ctx.request_context.lifespan_context
@@ -3884,7 +3957,10 @@ def _create_mcp_server(
             )
         return _serialize_control_result(snapshot)
 
-    @mcp.tool()
+    @mcp.tool(
+        description=tool_definitions.TOOL_DESCRIPTIONS["mark_beans_added"],
+        annotations=tool_definitions.TOOL_ANNOTATIONS["mark_beans_added"],
+    )
     async def mark_beans_added(  # pyright: ignore[reportUntypedFunctionDecorator, reportUnusedFunction]
         ctx: Context[ServerSession, ServerContext],
     ) -> EventCommandResult:
@@ -3913,7 +3989,10 @@ def _create_mcp_server(
             event_count=len(snapshot.event_timeline),
         )
 
-    @mcp.tool()
+    @mcp.tool(
+        description=tool_definitions.TOOL_DESCRIPTIONS["mark_first_crack"],
+        annotations=tool_definitions.TOOL_ANNOTATIONS["mark_first_crack"],
+    )
     async def mark_first_crack(  # pyright: ignore[reportUntypedFunctionDecorator, reportUnusedFunction]
         ctx: Context[ServerSession, ServerContext],
     ) -> EventCommandResult:
@@ -3935,10 +4014,13 @@ def _create_mcp_server(
             server_context.first_crack_runtime.note_operator_first_crack(result.session_id)
         return result
 
-    @mcp.tool()
+    @mcp.tool(
+        description=tool_definitions.TOOL_DESCRIPTIONS["drop_beans"],
+        annotations=tool_definitions.TOOL_ANNOTATIONS["drop_beans"],
+    )
     async def drop_beans(  # pyright: ignore[reportUntypedFunctionDecorator, reportUnusedFunction]
         ctx: Context[ServerSession, ServerContext],
-        expected_session_id: str | None = None,
+        expected_session_id: tool_definitions.RecoveryDropSessionId = None,
     ) -> EventCommandResult:
         """Drop beans through the driver and record the cooling transition."""
         server_context = ctx.request_context.lifespan_context
@@ -3977,10 +4059,13 @@ def _create_mcp_server(
         _stop_runtimes_after_drop(server_context, session=session, snapshot=snapshot)
         return _serialize_event_result(snapshot=snapshot, event=event)
 
-    @mcp.tool()
+    @mcp.tool(
+        description=tool_definitions.TOOL_DESCRIPTIONS["start_cooling"],
+        annotations=tool_definitions.TOOL_ANNOTATIONS["start_cooling"],
+    )
     async def start_cooling(  # pyright: ignore[reportUntypedFunctionDecorator, reportUnusedFunction]
         ctx: Context[ServerSession, ServerContext],
-        expected_session_id: str | None = None,
+        expected_session_id: tool_definitions.RecoveryStartCoolingSessionId = None,
     ) -> EventCommandResult:
         """Start cooling through the driver as an explicit recovery command."""
         server_context = ctx.request_context.lifespan_context
@@ -4037,10 +4122,13 @@ def _create_mcp_server(
                 )
         return _serialize_event_result(snapshot=snapshot, event=event)
 
-    @mcp.tool()
+    @mcp.tool(
+        description=tool_definitions.TOOL_DESCRIPTIONS["stop_cooling"],
+        annotations=tool_definitions.TOOL_ANNOTATIONS["stop_cooling"],
+    )
     async def stop_cooling(  # pyright: ignore[reportUntypedFunctionDecorator, reportUnusedFunction]
         ctx: Context[ServerSession, ServerContext],
-        expected_session_id: str | None = None,
+        expected_session_id: tool_definitions.RecoveryStopCoolingSessionId = None,
     ) -> EventCommandResult:
         """Stop cooling through the configured driver boundary."""
         server_context = ctx.request_context.lifespan_context
@@ -4138,10 +4226,13 @@ def _create_mcp_server(
         )
         return _serialize_event_result(snapshot=snapshot, event=event)
 
-    @mcp.tool()
+    @mcp.tool(
+        description=tool_definitions.TOOL_DESCRIPTIONS["export_roast_log"],
+        annotations=tool_definitions.TOOL_ANNOTATIONS["export_roast_log"],
+    )
     async def export_roast_log(  # pyright: ignore[reportUntypedFunctionDecorator, reportUnusedFunction]
         ctx: Context[ServerSession, ServerContext],
-        session_id: str | None = None,
+        session_id: tool_definitions.ExportSessionId = None,
     ) -> ExportRoastLogResult:
         """Write a snapshot export for one roast session."""
         server_context = ctx.request_context.lifespan_context
@@ -4263,11 +4354,14 @@ def _create_mcp_server(
             note=export.note,
         )
 
-    @mcp.tool()
+    @mcp.tool(
+        description=tool_definitions.TOOL_DESCRIPTIONS["emergency_stop"],
+        annotations=tool_definitions.TOOL_ANNOTATIONS["emergency_stop"],
+    )
     async def emergency_stop(  # pyright: ignore[reportUntypedFunctionDecorator, reportUnusedFunction]
         ctx: Context[ServerSession, ServerContext],
-        reason: str = "manual emergency stop",
-        expected_session_id: str | None = None,
+        reason: tool_definitions.EmergencyReason = "manual emergency stop",
+        expected_session_id: tool_definitions.EmergencySessionId = None,
     ) -> EventCommandResult:
         """Call the configured driver safety method and record a fault event."""
         server_context = ctx.request_context.lifespan_context
@@ -4560,11 +4654,13 @@ def _create_mcp_server(
                 if cleanup_error is not None and primary_error is None:
                     raise cleanup_error
 
-    @mcp.tool()
+    @mcp.tool(
+        annotations=tool_definitions.TOOL_ANNOTATIONS["set_recording_metadata"],
+    )
     def set_recording_metadata(  # pyright: ignore[reportUntypedFunctionDecorator, reportUnusedFunction]
         ctx: Context[ServerSession, ServerContext],
-        origin: str,
-        roast_num: int,
+        origin: tool_definitions.RecordingOrigin,
+        roast_num: tool_definitions.RecordingRoastNumber,
     ) -> SetRecordingMetadataResult:
         """Store bean origin + roast number for the next roast's audio recording.
 
@@ -4574,10 +4670,11 @@ def _create_mcp_server(
         into the coffee-first-crack-detection annotation pipeline. This is purely
         additive metadata: it sends no hardware command. If never called,
         recording falls back to the session id as origin and roast number 0.
+        The label applies to every later roast until it is replaced.
 
         Args:
             origin: Bean origin slug (e.g. ``"brazil"``).
-            roast_num: 1-based roast number.
+            roast_num: Roast number, normally counted from 1.
 
         Returns:
             The stored origin and roast number.
