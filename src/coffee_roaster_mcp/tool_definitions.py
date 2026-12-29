@@ -57,7 +57,8 @@ TOOL_ANNOTATIONS: Final[dict[str, ToolAnnotations]] = {
     "set_heat": _changes(destructive=True, idempotent=True),
     "set_fan": _changes(destructive=True, idempotent=True),
     "contain_heat_fixed_zero": _changes(destructive=True, idempotent=True),
-    "mark_beans_added": _changes(destructive=False, idempotent=False),
+    # Also processes queued audio windows, which removes them.
+    "mark_beans_added": _changes(destructive=True, idempotent=False),
     "mark_first_crack": _changes(destructive=False, idempotent=False),
     "drop_beans": _changes(destructive=True, idempotent=False),
     "drop_beans_exact_session": _changes(destructive=True, idempotent=True),
@@ -119,17 +120,18 @@ Start a new roast session: connect the configured roaster and begin background t
 sampling.
 
 Call it once to begin a new roast. Never start a session just to issue an emergency stop or to \
-recover from a fault. On a real Hottop it opens the serial port and starts sending commands. It \
-does not set heat or fan, or clear levels left by an earlier session, so check device_state in \
-get_roast_state straight afterwards. In audio mode it prepares the configured audio source and \
-may download the detection model; check first_crack_status, because a roast can start without \
-working detection.
+recover from a fault. On a real Hottop it starts, or carries on, sending commands with whatever \
+levels the driver already holds. It does not set heat or fan or clear levels left by an earlier \
+session, so check device_state in get_roast_state straight afterwards. In audio mode it \
+prepares the configured audio source and may download the detection model; check \
+first_crack_status, because a roast can start without working detection.
 
 Refused while a session is active. After an emergency stop it is also refused until the stop is \
-verified, any beans are dropped and cooling is stopped. If it returns an error, the roaster may \
-already be connected or a session may exist: check session_presence in get_server_info and the \
-roaster itself. Some sampling failures trigger an emergency stop, but others do not, so never \
-rely on that to turn heat off. Call set_recording_metadata first if the audio should be \
+verified, any recorded beans have been dropped and cooling is stopped. The server cannot see \
+beans that were never recorded, so check the drum yourself. If it returns an error, the roaster \
+may already be connected or a session may exist: check session_presence in get_server_info and \
+the roaster itself. Some sampling failures trigger an emergency stop, but others do not, so \
+never rely on that to turn heat off. Call set_recording_metadata first if the audio should be \
 labelled.""",
     "finalise_cold_characterisation_session": """\
 End a cold-characterisation session: stop sampling and recording, then disconnect the roaster.
@@ -146,32 +148,35 @@ Return the roast's phase, latest temperatures, commanded controls, events and fi
 status.
 
 Poll this throughout a roast. The _c temperatures are Celsius and are the last values accepted: \
-on a Hottop they can be missing or stale, or wrong if the configured temperature unit does not \
-match the roaster. For heat, fan and cooling, trust device_state, which holds the driver's \
-latest commanded levels; the top-level values describe the session and can differ, especially \
-after a failed emergency stop. Neither proves what the roaster is physically doing. It sends no \
-control command, but it is not a pure read: during an active roast it can store telemetry, push \
-out the oldest stored samples, and record beans added or first crack from automatic detection. \
-Fails if no session has been started. For settings, use get_runtime_config; for files, use \
-export_roast_log.""",
+on a Hottop they can be missing or stale, or wrong if the temperature unit is misconfigured; \
+the 'auto' unit can mistake Fahrenheit for Celsius, so compare readings with the roaster. For \
+heat, fan and cooling, trust device_state, which holds the driver's latest commanded levels; \
+the top-level values describe the session and can differ, especially after a failed emergency \
+stop. Neither proves what the roaster is physically doing. It sends no control command, but it \
+is not a pure read: during an active roast it can store telemetry, push out the oldest stored \
+samples, and record beans added or first crack from automatic detection. Fails if no session \
+has been started. For settings, use get_runtime_config; for files, use export_roast_log.""",
     "set_heat": """\
 Set the commanded heater level. It stays there until something changes it.
 
 Needs an active session. Accepted in every active phase, including before beans are added and \
 during cooling, with no temperature limit, so check device_state in get_roast_state first and \
-confirm the returned level. Any level above 0 also starts the drum. drop_beans sets heat to 0, \
-but a later set_heat can raise it again, and stop_cooling does not turn it off. Refused while \
-another command is running or a drop is unresolved. If heat cannot be turned off, use \
-emergency_stop and the roaster's own controls. For airflow, use set_fan.""",
+confirm the returned level. Any level above 0 also starts the drum. A new drop sets heat to 0, \
+but a later set_heat can raise it again, and neither repeating the drop nor stop_cooling turns \
+it off. It can be refused while another roaster command is running or when the server knows a \
+drop is unresolved, but after a failed drop do not assume it is blocked: check the roaster \
+first. If heat cannot be turned off, use emergency_stop and the roaster's own controls. For \
+airflow, use set_fan.""",
     "set_fan": """\
 Set the commanded main-fan level. It stays there until something changes it.
 
 Needs an active session. Accepted in every active phase, with no temperature limit; 0 is \
 accepted even while cooling and removes the commanded airflow. A new drop or cooling command \
 sets it to 100, but repeating either in a normal roast does not restore a fan you have turned \
-down; use set_fan for that. It does not change heat; use set_heat for that. Refused while \
-another command is running or a drop is unresolved. On a Hottop this is the main fan, not the \
-separate roast fan.""",
+down; use set_fan for that. It does not change heat; use set_heat for that. It can be refused \
+while another roaster command is running or when the server knows a drop is unresolved, but \
+after a failed drop do not assume it is blocked: check the roaster first. On a Hottop this is \
+the main fan, not the separate roast fan.""",
     "contain_heat_fixed_zero": """\
 Turn commanded heat to 0 for one exact active session, and return evidence of the command.
 
@@ -236,16 +241,17 @@ Stop cooling and end the roast session.
 
 First check on the roaster that the beans have cleared the drum and cooled, and that \
 heat_level_percent is 0 in device_state from get_roast_state. It turns off the cooling motor, \
-main fan and drum, closes the drop chute, and stops sampling and recording. In a normal roast \
-it does NOT turn heat off or refuse when heat is on: if heat is above 0, call set_heat with 0 \
-and confirm it first. Once a normal session ends, set_heat and emergency_stop are refused, \
-while the server keeps sending a Hottop the last commanded levels.
+main fan and drum, closes the drop chute, and stops sampling. Any audio recording still running \
+is asked to stop and may finish shortly afterwards. In a normal roast it does NOT turn heat off \
+or refuse when heat is on: if heat is above 0, call set_heat with 0 and confirm it first. Once \
+a normal session ends, set_heat and emergency_stop are refused, while the server keeps sending \
+a Hottop the last commanded levels.
 
 An active roast must have been dropped first. After an emergency stop it needs a verified stop \
-with heat at 0 and, if beans were added, a recorded drop; the session stays a fault, and a new \
-session may still be refused. If it is blocked, use the roaster's own controls. A repeat after \
-success is refused. After an error, cooling may be running or may have restarted, so check the \
-roaster before trying again. Afterwards, call export_roast_log.""",
+with heat at 0 and, if beans added was recorded, evidence that they were dropped; the session \
+stays a fault, and a new session may still be refused. If it is blocked, use the roaster's own \
+controls. A repeat after success is refused. After an error, cooling may be running or may have \
+restarted, so check the roaster before trying again. Afterwards, call export_roast_log.""",
     "export_roast_log": """\
 Write a roast session's log files and return their paths.
 
@@ -363,8 +369,8 @@ EmergencyReason = Annotated[
     str,
     Field(
         description=(
-            "Why the roast is being stopped, in plain words. Saved with the fault event when that "
-            "is recorded."
+            "Why the roast is being stopped, in plain words. Normally saved with the fault event; "
+            "a failed repeat may record the server's own reason instead."
         )
     ),
 ]
