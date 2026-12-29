@@ -54,7 +54,8 @@ TOOL_ANNOTATIONS: Final[dict[str, ToolAnnotations]] = {
     "set_fan": _changes(destructive=True, idempotent=True),
     # Also processes queued audio windows, which removes them.
     "mark_beans_added": _changes(destructive=True, idempotent=False),
-    "mark_first_crack": _changes(destructive=False, idempotent=False),
+    # Also replaces the detector status note.
+    "mark_first_crack": _changes(destructive=True, idempotent=False),
     "drop_beans": _changes(destructive=True, idempotent=False),
     "start_cooling": _changes(destructive=True, idempotent=False),
     # A failed recovery stop can turn cooling back on and be sent again.
@@ -112,34 +113,36 @@ not have been left with everything off. Repeating a finished call returns the st
 Return the roast's phase, latest temperatures, commanded controls, events and first-crack \
 status.
 
-Poll this throughout a roast. The _c temperatures are Celsius and are the last values accepted: \
-on a Hottop they can be missing or stale, or wrong if the temperature unit is misconfigured; \
-the 'auto' unit can mistake Fahrenheit for Celsius, so compare readings with the roaster. For \
-heat, fan and cooling, trust device_state, which holds the driver's latest commanded levels; \
-the top-level values describe the session and can differ, especially after a failed emergency \
-stop. Neither proves what the roaster is physically doing. It sends no control command, but it \
-is not a pure read: during an active roast it can store telemetry, push out the oldest stored \
-samples, and record beans added or first crack from automatic detection. Fails if no session \
-has been started. For settings, use get_runtime_config; for files, use export_roast_log.""",
+Poll this throughout a roast. The device_state temperatures are the last accepted Celsius \
+readings. On a Hottop they can be missing or stale, or wrong if the temperature unit is \
+misconfigured; the 'auto' unit can mistake Fahrenheit for Celsius, so compare readings with the \
+roaster. For heat, fan and cooling, trust device_state, which holds the driver's latest \
+commanded levels; the top-level values describe the session and can differ, especially after a \
+failed emergency stop. Neither proves what the roaster is physically doing. It sends no control \
+command, but it is not a pure read: during an active roast it can store telemetry, push out the \
+oldest stored samples, and record beans added or first crack from automatic detection. Fails if \
+no session has been started. For settings, use get_runtime_config; for files, use \
+export_roast_log.""",
     "set_heat": """\
 Set the commanded heater level. It stays there until something changes it.
 
 Needs an active session. Accepted in every active phase, including before beans are added and \
 during cooling, with no temperature limit, so check device_state in get_roast_state first and \
-confirm the returned level. Any level above 0 also starts the drum. A new drop sets heat to 0, \
-but a later set_heat can raise it again, and neither repeating the drop nor stop_cooling turns \
-it off. It can be refused while another roaster command is running. After a failed drop do not \
-assume it is blocked: check the roaster first. If heat cannot be turned off, use emergency_stop \
-and the roaster's own controls. For airflow, use set_fan.""",
+confirm the returned level. Any level above 0 also starts the drum; setting 0 leaves it \
+running. A new drop sets heat to 0, but a later set_heat can raise it again, and neither \
+repeating the drop nor stop_cooling turns it off. It can be refused while another roaster \
+command is running. After a failed drop do not assume it is blocked: check the roaster first. \
+If heat cannot be turned off, use emergency_stop and the roaster's own controls. For airflow, \
+use set_fan.""",
     "set_fan": """\
 Set the commanded main-fan level. It stays there until something changes it.
 
 Needs an active session. Accepted in every active phase, with no temperature limit; 0 is \
-accepted even while cooling and removes the commanded airflow. A new drop or cooling command \
-sets it to 100, but repeating either in a normal roast does not restore a fan you have turned \
-down; use set_fan for that. It does not change heat; use set_heat for that. It can be refused \
-while another roaster command is running. After a failed drop do not assume it is blocked: \
-check the roaster first. On a Hottop this is the main fan, not the separate roast fan.""",
+accepted even while cooling and removes the commanded airflow. A new drop or start_cooling \
+command sets it to 100, but repeating either in a normal roast does not restore a fan you have \
+turned down; use set_fan for that. It does not change heat; use set_heat for that. It can be \
+refused while another roaster command is running. After a failed drop do not assume it is \
+blocked: check the roaster first. On a Hottop this is the main fan, not the separate roast fan.""",
     "mark_beans_added": """\
 Record that the beans went into the drum, which starts the roast timeline.
 
