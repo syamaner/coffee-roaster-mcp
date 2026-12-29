@@ -4667,8 +4667,8 @@ def _create_mcp_server(
         Call this BEFORE starting the roast. The recorder reads it when it creates
         the WAVs, naming them ``mic{N}-{origin}-roast{N}.wav`` and writing a
         ``{origin}-roast{N}-session.json`` so the captured audio plugs straight
-        into the coffee-first-crack-detection annotation pipeline. This is purely
-        additive metadata: it sends no hardware command. If never called,
+        into the coffee-first-crack-detection annotation pipeline. It
+        replaces any label set earlier and sends no hardware command. If never called,
         recording falls back to the session id as origin and roast number 0.
         The label applies to every later roast until it is replaced.
 
