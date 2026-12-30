@@ -32,6 +32,7 @@ import coffee_roaster_mcp.artifacts as artifacts_module
 import coffee_roaster_mcp.audio as audio_module
 import coffee_roaster_mcp.mcp_server as mcp_server
 import coffee_roaster_mcp.session as session_module
+from coffee_roaster_mcp import tool_definitions
 from coffee_roaster_mcp.config import AmbientConfig, AppConfig, ConfigError, FirstCrackConfig
 from coffee_roaster_mcp.detector import FirstCrackDetectorAdapter
 from coffee_roaster_mcp.drivers import (
@@ -1323,8 +1324,12 @@ def test_simulation_reception_tool_uses_the_registered_closed_protocol_in_memory
                             "type": "string",
                             "minLength": 1,
                             "maxLength": 128,
+                            "description": tool_definitions.EXACT_SESSION_ID_DESCRIPTION,
                         },
-                        "evidence_protocol": {"const": "hottop_reception_evidence/v1"},
+                        "evidence_protocol": {
+                            "const": "hottop_reception_evidence/v1",
+                            "description": tool_definitions.RECEPTION_PROTOCOL_DESCRIPTION,
+                        },
                     },
                     "required": ["expected_session_id", "evidence_protocol"],
                     "additionalProperties": False,

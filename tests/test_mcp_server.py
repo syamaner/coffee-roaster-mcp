@@ -29,6 +29,7 @@ from pydantic import BaseModel, ConfigDict
 
 import coffee_roaster_mcp.mcp_server as mcp_server
 import coffee_roaster_mcp.session as session_module
+from coffee_roaster_mcp import tool_definitions
 from coffee_roaster_mcp.ambient_runtime import AmbientRuntimeSnapshot, AmbientRuntimeState
 from coffee_roaster_mcp.artifacts import ResolvedArtifact, ResolvedDetectorArtifacts
 from coffee_roaster_mcp.audio import AudioCaptureSnapshot, AudioWindow
@@ -378,12 +379,14 @@ async def _assert_stdio_fixed_zero_schema(tmp_path: Path) -> None:
             "description": "Strict raw SDK-boundary arguments for the fixed-zero containment tool.",
             "properties": {
                 "expected_session_id": {
+                    "description": tool_definitions.EXACT_SESSION_ID_DESCRIPTION,
                     "maxLength": 128,
                     "minLength": 1,
                     "title": "Expected Session Id",
                     "type": "string",
                 },
                 "containment_protocol": {
+                    "description": tool_definitions.CONTAINMENT_PROTOCOL_DESCRIPTION,
                     "const": "fixed_zero/v1",
                     "title": "Containment Protocol",
                     "type": "string",
